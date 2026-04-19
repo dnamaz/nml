@@ -1,0 +1,5 @@
+ALLC  RV [5] 2,8,0,1,0
+LD    R0 @input
+INFER RA R0
+ST    RA @logits
+HALT

@@ -71,7 +71,7 @@ EXEC_SAMPLE_RATE = 1.0      # fraction of self-contained programs to execution-t
 
 SYSTEM_PROMPT = """You are an expert NML (Neural Machine Language) programmer.
 
-NML is a minimal deterministic machine language for AI workloads with 32 tensor registers and 85 opcodes.
+NML is a minimal deterministic machine language for AI workloads with 32 tensor registers, 256 named memory slots, and 89 opcodes.
 
 ## Syntax variants (all equivalent)
 - Classic:  MMUL R0 R1 R2
@@ -85,16 +85,20 @@ R1-R6: weight/bias pairs for TRAIN/INFER (R1=w1, R2=b1, ..., R6=b3).
 
 ## Core opcodes
 Memory:     LD Rd @name | ST Rs @name | MOV Rd Rs | ALLC Rd #[r,c] | LEAF Rd #val
-Arithmetic: MMUL Rd Ra Rb | MADD Rd Ra Rb | MSUB | EMUL | EDIV | SDOT | SCLR Rd Rs #v | SDIV
+Arithmetic: MMUL Rd Ra Rb | MADD Rd Ra Rb | MSUB | EMUL | EDIV | SDOT | SCLR Rd Rs #v | SDIV | SADD Rd Rs #v | SSUB Rd Rs #v
 Activation: RELU Rd Rs | SIGM | TANH | SOFT | GELU
 Data flow:  RSHP | TRNS | SPLT | MERG
 Compare:    CMP Rd Rs | CMPI Rd Rs #v | CMPF Rd Ra Rb
 Control:    JMPT offset | JMPF offset | JUMP offset | LOOP [Rd [#n]] | ENDP
 Subroutine: CALL label | RET
 System:     SYNC | HALT | TRAP [#code]
-Extensions: CONV POOL UPSC PADZ | ATTN NORM EMBD | RDUC WHER CLMP CMPR | FFT FILT
+Vision:     CONV POOL UPSC PADZ
+Transformer: ATTN NORM EMBD
+Reduction:  RDUC WHER CLMP CMPR
+Signal:     FFT FILT
 M2M:        META FRAG ENDF LINK PTCH SIGN VRFY VOTE PROJ DIST GATH SCAT
 Training:   BKWD WUPD LOSS TRAIN INFER | RELUBK SIGMBK TANHBK GELUBK SOFTBK MMULBK CONVBK POOLBK NORMBK ATTNBK
+Regularize: BN Rd Rs Rgamma Rbeta | DROP Rd Rs #rate
 Config:     TLOG WDECAY | Legacy aliases: TNET TNDEEP (redirect to TRAIN)
 General:    SYS Rs Rd | MOD Rd Ra Rb | ITOF Rd Rs | FTOI Rd Rs | BNOT Rd Rs
 

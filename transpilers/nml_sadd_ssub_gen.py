@@ -61,7 +61,7 @@ def gen_sadd():
         inp, out, v = rand_input(), rand_output(), rand_v()
         pairs.append(pair(
             f"Write NML in verbose syntax to add scalar {v} to {inp}.",
-            f"LOAD R0 @{inp}\nSCALAR_ADD R1 R0 #{v}\nSTORE R1 @{out}\nHALT"))
+            f"LD R0 @{inp}\nSADD R1 R0 #{v}\nST R1 @{out}\nHALT"))
     return pairs
 
 
@@ -97,7 +97,7 @@ def gen_ssub():
         inp, out, v = rand_input(), rand_output(), rand_v()
         pairs.append(pair(
             f"Write NML in verbose syntax to subtract scalar {v} from {inp}.",
-            f"LOAD R0 @{inp}\nSCALAR_SUB R1 R0 #{v}\nSTORE R1 @{out}\nHALT"))
+            f"LD R0 @{inp}\nSSUB R1 R0 #{v}\nST R1 @{out}\nHALT"))
     return pairs
 
 

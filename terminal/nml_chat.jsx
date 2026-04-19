@@ -1,13 +1,29 @@
 import { useState, useRef, useEffect, useCallback } from "react";
+import systemPromptsData from "../serve/system_prompts.json";
 
 function _getPort() {
   try {
     return new URLSearchParams(window.location.search).get("port") || "8082";
   } catch { return "8082"; }
 }
+function _getThinkPort() {
+  try {
+    return new URLSearchParams(window.location.search).get("think_port") || "8084";
+  } catch { return "8084"; }
+}
 const NML_PORT = _getPort();
 const API_BASE = `http://localhost:${NML_PORT}/v1`;
 const EXEC_BASE = `http://localhost:${NML_PORT}`;
+const THINK_BASE = `http://localhost:${_getThinkPort()}/v1`;
+
+const EXPLAIN_SYSTEM_PROMPT =
+  "You are an NML expert explaining a program and its runtime output. " +
+  "Be concrete about opcode semantics — EMUL is element-wise multiply, SDOT is dot product, " +
+  "MMUL is matrix multiply, MADD is element-wise add, TACC is running accumulator. " +
+  "Walk through the program line by line, then explain each output register value: " +
+  "what computation produced it, what the numbers mean, and whether the result looks correct " +
+  "given the inputs. If an output is all zeros or looks wrong, say so and explain why. " +
+  "Keep it tight — 10-15 lines max.";
 
 let _wasmModule = null;
 let _wasmReady = false;
@@ -122,75 +138,10 @@ const NML_SYMBOLIC = new Set([
   "⌐ˈ","σˈ","τˈ","ℊˈ","Σˈ","×ˈ","⊛ˈ","⊓ˈ","‖ˈ","⊙ˈ","⥁ˈ",
 ]);
 
+// System prompts loaded from serve/system_prompts.json — edit the JSON to change prompts.
 const SYSTEM_PROMPTS = {
-  classic: `You are an NML v0.10.0 code generator. NML is an 89-opcode tensor register machine with 32 registers (R0-RV).
-
-CRITICAL RULES:
-- LEAF R0 #42.0 loads constants (# prefix). LD R0 @name loads from memory (@ prefix). Never mix them.
-- Every program MUST end with HALT.
-- CALL #N at line X lands on X+N+1. Subroutine right after HALT: use CALL #2, NOT #3.
-- JMPT/JMPF/JUMP offset math: target = current_line + offset + 1.
-- No ADD, SUB, MUL, INCR, or LDI instruction exists. Use TACC for addition, EMUL for element-wise multiply, SCLR for scalar multiply.
-- Increment pattern: LEAF RC #1.0 then TACC RD RD RC.
-- TLOG #n sets print interval (no register). TRAIN Rs [@input] [@labels] runs config-driven training.
-- INFER Rd Rs runs forward pass only (no weight update). WDECAY Rd #lambda applies weight decay.
-- BN Rd Rs [Rgamma [Rbeta]] applies batch normalization (2D or 4D tensors).
-- DROP Rd Rs #rate applies inverted dropout; use #0.0 at inference time to disable.
-
-ALL 89 OPCODES:
-Arithmetic: MMUL MADD MSUB EMUL EDIV SDOT/DOT SCLR SDIV SADD SSUB
-Activation: RELU SIGM TANH SOFT GELU
-Memory: LD ST MOV ALLC LEAF
-Data flow: RSHP TRNS SPLT MERG
-Compare: CMP CMPI CMPF
-Control: JMPT JMPF JUMP LOOP ENDP CALL RET
-System: HALT TRAP SYNC SYS MOD ITOF FTOI BNOT
-Vision: CONV POOL UPSC PADZ
-Transformer: ATTN NORM EMBD
-Reduction: RDUC WHER CLMP CMPR
-Signal: FFT FILT
-M2M: META FRAG ENDF LINK PTCH SIGN VRFY VOTE PROJ DIST GATH SCAT/SCTR
-Training: BKWD WUPD LOSS TNET TNDEEP TRAIN INFER WDECAY TLOG BN DROP
-Backward: RELUBK SIGMBK TANHBK GELUBK SOFTBK MMULBK CONVBK POOLBK NORMBK ATTNBK
-
-BACKWARD OPCODE PATTERNS:
-- Activation backward: RELUBK Rd Rgrad Rinput (gradient through activation)
-- MMULBK Rd_dinput Rd_dweight Rgrad Rinput Rweight (matmul backward, outputs 2 gradients)
-- CONVBK Rd_dinput Rd_dkernel Rgrad Rinput Rkernel (conv backward, outputs 2 gradients)
-- ATTNBK Rd_dq Rgrad Rq Rk Rv (attention backward, 5 args)
-- Training loop: LOOP #N ... forward ... LOSS ... backward ... WUPD ... ENDP
-
-REGISTERS: R0-R9 (general), RA (accumulator), RB (general), RC (scratch), RD (counter), RE (condition flag set by CMP/CMPI/CMPF), RF (stack pointer), RG-RI (gradients), RJ (learning rate), RK-RV (training/hive).`,
-
-  symbolic: `You are an NML v0.10.0 code generator. ALWAYS use symbolic syntax with Greek register names. Never use classic opcode mnemonics.
-
-CRITICAL RULES:
-- ∎ ι #42.0 loads constants (# prefix). ↓ ι @name loads from memory (@ prefix). Never mix them.
-- Every program MUST end with ◼.
-- ⇒ #N at line X lands on X+N+1. Subroutine right after ◼: use ⇒ #2, NOT #3.
-- ↗/↘/→ offset math: target = current_line + offset + 1.
-- No ADD, SUB, MUL, or INCR exists. Use ∑ for addition, ⊗ for element-wise multiply, ∗ for scalar multiply.
-- Increment pattern: ∎ γ #1.0 then ∑ δ δ γ.
-- ⊞ (batch norm): ⊞ ι κ [λ [μ]] normalizes tensor. ≋ (dropout): ≋ ι κ #rate applies inverted dropout.
-
-ALL 89 SYMBOLIC OPCODES:
-Arithmetic: × (matmul) ⊕ (add) ⊖ (sub) ⊗ (emul) ⊘ (ediv) · (dot) ∗ (scale) ÷ (sdiv) ∔ (sadd) ∸ (ssub)
-Activation: ⌐ (relu) σ (sigmoid) τ (tanh) Σ (softmax) ℊ (gelu)
-Memory: ↓ (load) ↑ (store) ← (move) □ (alloc) ∎ (leaf/constant)
-Data flow: ⊤ (transpose) ⊢ (split) ⊣ (merge)
-Compare: ≶ (cmp) ≺/ϟ (cmpi) ⋈ (cmpf)
-Control: ↗ (jmpt) ↘ (jmpf) → (jump) ↻ (loop) ↺ (endp) ⇒ (call) ⇐ (ret)
-Tree: ∎ (leaf) ∑ (accumulate)
-System: ◼ (halt) ⚠ (trap) ⏸ (sync) ⚙ (sys) % (mod) ⊶ (itof) ⊷ (ftoi) ¬ (bnot)
-Vision: ⊛ (conv) ⊓ (pool) ⊔ (upsc) ⊡ (padz)
-Transformer: ⊙ (attn) ‖ (norm) ⊏ (embd)
-Reduction: ⊥/ϛ (rduc) ⊻ (wher) ⊧ (clmp) ⊜ (cmpr)
-Signal: ∿ (fft) ⋐ (filt)
-M2M: § (meta) ◆ (frag) ◇ (endf) ⊿ (ptch) ✦ (sign) ✓ (vrfy) ⚖ (vote) ⟐ (proj) ⟂ (dist) ⊃ (gath) ⊂ (scat)
-Training: ∇ (bkwd) ⟳ (wupd) △ (loss) ⥁ (tnet) ⊞ (bn) ≋ (drop)
-Backward: ⌐ˈ (relubk) σˈ (sigmbk) τˈ (tanhbk) ℊˈ (gelubk) Σˈ (softbk) ×ˈ (mmulbk) ⊛ˈ (convbk) ⊓ˈ (poolbk) ‖ˈ (normbk) ⊙ˈ (attnbk) ⥁ˈ (tndeep)
-
-REGISTERS (always use Greek): ι κ λ μ ν ξ ο π ρ ς (R0-R9), α (accumulator), β (general), γ (scratch), δ (counter), φ (flag), ψ (stack), η θ ζ (gradients), ω (learning rate), χ υ ε (training).`,
+  classic: systemPromptsData?.chat_classic?.prompt || "You are an NML v0.10.0 code generator. Output NML code only. End every program with HALT.",
+  symbolic: systemPromptsData?.chat_symbolic?.prompt || "You are an NML v0.10.0 code generator. Use symbolic syntax with Greek register names. Output NML code only. End every program with ◼.",
 };
 
 function isNMLCode(text) {
@@ -554,10 +505,25 @@ function RunButton({ code, onResult, messageText }) {
     const parts = [...contextData];
     if (needsInputs) {
       for (const name of needsInputs) {
-        const val = inputs[name]?.trim() || "0.0";
-        const nums = val.split(",").map(v => v.trim());
+        const raw = inputs[name]?.trim() || "0.0";
+
+        // Form 1 — full fixture line: "@vector shape=1,4 data=1,2,3,4"
+        if (/^@\w+\s+shape=/.test(raw)) {
+          parts.push(raw);
+          continue;
+        }
+
+        // Form 2 — explicit shape/dtype without leading @name:
+        //   "shape=4,4 data=1,2,...,16"  or  "shape=2,2 dtype=f32 data=..."
+        if (/\bshape=/.test(raw) && /\bdata=/.test(raw)) {
+          parts.push(`@${name} ${raw}`);
+          continue;
+        }
+
+        // Form 3 — bare comma-separated numbers → 1xN f32 vector
+        const nums = raw.split(",").map(v => v.trim()).filter(v => v !== "");
         const shape = nums.length > 1 ? `1,${nums.length}` : "1";
-        parts.push(`@${name} shape=${shape} data=${nums.join(",")}`);
+        parts.push(`@${name} shape=${shape} data=${nums.join(",") || "0.0"}`);
       }
     }
     return parts.join("\n");
@@ -698,7 +664,7 @@ function RunButton({ code, onResult, messageText }) {
                   <input
                     value={inputs[name] || ""}
                     onChange={e => setInputs(prev => ({ ...prev, [name]: e.target.value }))}
-                    placeholder="0.0"
+                    placeholder="0.1, 0.2, 0.3"
                     style={{
                       background: COLORS.bg, color: COLORS.text, border: `1px solid ${COLORS.border}`,
                       borderRadius: 3, padding: "2px 6px", fontFamily: FONT, fontSize: 10,
@@ -707,6 +673,20 @@ function RunButton({ code, onResult, messageText }) {
                   />
                 </div>
               ))}
+              <div style={{
+                fontSize: 8, color: COLORS.textDim, marginTop: 4,
+                lineHeight: "13px",
+              }}>
+                <div>
+                  <span style={{ color: "#ffcc00" }}>1,2,3,4</span> → 1×4 f32 vector
+                </div>
+                <div>
+                  <span style={{ color: "#ffcc00" }}>shape=2,2 data=1,2,3,4</span> → shaped tensor
+                </div>
+                <div>
+                  <span style={{ color: "#ffcc00" }}>shape=4 dtype=i32 data=1,2,3,4</span> → with dtype
+                </div>
+              </div>
             </>
           )}
         </div>
@@ -715,9 +695,66 @@ function RunButton({ code, onResult, messageText }) {
   );
 }
 
-function ExecutionResult({ content, defaultCollapsed = true }) {
+function ExecutionResult({ content, defaultCollapsed = true, code, outputDetail, cycles, timeUs }) {
   const [collapsed, setCollapsed] = useState(defaultCollapsed);
+  const [explainState, setExplainState] = useState("idle");  // idle | loading | done | error
+  const [explainText, setExplainText] = useState("");
   const isError = content.includes("failed") || content.includes("ERROR");
+  const canExplain = !!code && !isError;
+
+  const handleExplain = async (e) => {
+    e.stopPropagation();
+    if (explainState === "loading") return;
+    setExplainState("loading");
+    setExplainText("");
+    setCollapsed(false);
+
+    const user = `Program:\n\`\`\`\n${code}\n\`\`\`\n\n`
+      + (cycles ? `Executed in ${cycles} cycles (${timeUs} µs).\n\n` : "")
+      + `Output values:\n${outputDetail || "(none)"}\n\n`
+      + `Walk through the program, then explain each output. Flag anything that looks wrong.`;
+
+    let full = "";
+    try {
+      const r = await fetch(THINK_BASE + "/chat/completions", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          messages: [
+            { role: "system", content: EXPLAIN_SYSTEM_PROMPT },
+            { role: "user", content: user },
+          ],
+          stream: true,
+          max_tokens: 8192,
+          temperature: 0.3,
+        }),
+      });
+      if (!r.ok) throw new Error(`Think model returned ${r.status}`);
+      const reader = r.body.getReader();
+      const decoder = new TextDecoder();
+      let buffer = "";
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        buffer += decoder.decode(value, { stream: true });
+        const lines = buffer.split("\n");
+        buffer = lines.pop();
+        for (const line of lines) {
+          if (!line.startsWith("data: ")) continue;
+          const data = line.slice(6);
+          if (data === "[DONE]") break;
+          try {
+            const token = JSON.parse(data).choices?.[0]?.delta?.content;
+            if (token) { full += token; setExplainText(full); }
+          } catch {}
+        }
+      }
+      setExplainState("done");
+    } catch (err) {
+      setExplainText(`Could not reach think model at ${THINK_BASE}\n${err.message}`);
+      setExplainState("error");
+    }
+  };
 
   return (
     <div style={{
@@ -745,9 +782,32 @@ function ExecutionResult({ content, defaultCollapsed = true }) {
             {content.includes("cycles") ? content.match(/\(([^)]+)\)/)?.[1] || "" : ""}
           </span>
         </div>
-        <span style={{ fontSize: 10, color: COLORS.textDim, fontFamily: FONT }}>
-          {collapsed ? "▶ SHOW" : "▼ HIDE"}
-        </span>
+        <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+          {canExplain && (
+            <button
+              onClick={handleExplain}
+              disabled={explainState === "loading"}
+              style={{
+                background: "transparent",
+                border: `1px solid ${explainState === "done" ? COLORS.accent : "#00b4ff"}`,
+                color: explainState === "done" ? COLORS.accent : "#00b4ff",
+                padding: "2px 8px", borderRadius: 3, fontSize: 9,
+                cursor: explainState === "loading" ? "wait" : "pointer",
+                fontFamily: FONT, letterSpacing: 1,
+                opacity: explainState === "loading" ? 0.6 : 1,
+              }}
+              title="Ask the think model (Qwen3-4B) to explain the program and its output"
+            >
+              {explainState === "loading" ? "THINKING..."
+                : explainState === "done" ? "↻ RE-EXPLAIN"
+                : explainState === "error" ? "⚠ RETRY"
+                : "🧠 EXPLAIN"}
+            </button>
+          )}
+          <span style={{ fontSize: 10, color: COLORS.textDim, fontFamily: FONT }}>
+            {collapsed ? "▶ SHOW" : "▼ HIDE"}
+          </span>
+        </div>
       </div>
       {!collapsed && (
         <div style={{
@@ -756,6 +816,31 @@ function ExecutionResult({ content, defaultCollapsed = true }) {
           fontSize: 12, lineHeight: "20px", fontFamily: FONT,
         }}>
           <MessageContent text={content} />
+          {explainText && (
+            <div style={{
+              marginTop: 10, paddingTop: 10,
+              borderTop: `1px dashed ${COLORS.border}`,
+            }}>
+              <div style={{
+                fontSize: 7, fontWeight: 700, letterSpacing: 2,
+                color: "#00b4ff", marginBottom: 6,
+              }}>
+                EXPLANATION (think model)
+              </div>
+              {(() => {
+                const open = explainText.indexOf("<think>");
+                const close = explainText.indexOf("</think>");
+                const visible = close !== -1
+                  ? explainText.slice(close + "</think>".length).replace(/^\s+/, "")
+                  : open === -1 ? explainText : "";
+                const thinking = open !== -1 && close === -1;
+                if (thinking && !visible) {
+                  return <div style={{ opacity: 0.6, fontStyle: "italic" }}>Thinking…</div>;
+                }
+                return <MessageContent text={visible} />;
+              })()}
+            </div>
+          )}
         </div>
       )}
     </div>
@@ -817,51 +902,23 @@ export default function NMLChat() {
       summary = `**Execution${runtimeTag}**: ${result.status || "unknown"}${result.stderr ? " — " + result.stderr : ""}`;
     }
 
-    setMessages(prev => [...prev, { role: "execution", content: summary, collapsed: true }]);
-
-    if (result.status === "HALTED" && connected && selectedModel) {
-      setGenerating(true);
-      setStreamText("");
-      const outputDetail = Object.entries(result.outputs || {}).map(([k, v]) =>
-        `@${k} = ${Array.isArray(v) ? `[${v.map(n => n.toFixed(4)).join(", ")}]` : v.toFixed(4)}`
-      ).join("\n");
-      const explainPrompt = `Explain this NML program step by step, then explain each output register value and what it represents.\n\nProgram:\n\`\`\`\n${code}\n\`\`\`\n\nExecution completed in ${result.cycles} cycles (${result.time_us} µs).\n\nOutput values:\n${outputDetail}\n\nFor each output, explain: what computation produced this value, and what it means.`;
-      const apiMsgs = [
-        { role: "system", content: "You are an NML expert. Walk through the program instruction by instruction, then explain each output register value: what computation produced it, what the numeric value represents, and why it has that value. Be specific about the numbers." },
-        { role: "user", content: explainPrompt },
-      ];
-
-      let full = "";
-      try {
-        const r = await fetch(API_BASE + "/chat/completions", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ model: selectedModel, messages: apiMsgs, stream: true, max_tokens: 512, temperature: 0.3 }),
-        });
-        const reader = r.body.getReader();
-        const decoder = new TextDecoder();
-        while (true) {
-          const { done, value } = await reader.read();
-          if (done) break;
-          for (const line of decoder.decode(value).split("\n")) {
-            if (!line.startsWith("data: ")) continue;
-            const data = line.slice(6);
-            if (data === "[DONE]") break;
-            try {
-              const token = JSON.parse(data).choices?.[0]?.delta?.content;
-              if (token) { full += token; setStreamText(full); }
-            } catch {}
-          }
-        }
-      } catch {}
-
-      if (full) {
-        setMessages(prev => [...prev, { role: "assistant", content: full, ephemeral: true }]);
-      }
-      setStreamText("");
-      setGenerating(false);
-    }
-  }, [connected, selectedModel]);
+    // Store code + outputs alongside the execution message so the EXPLAIN
+    // button can reach them later. Explanation is now opt-in (no auto-fire).
+    const outputDetail = Object.entries(result.outputs || result.memory || {}).map(([k, v]) =>
+      `@${k} = ${Array.isArray(v) ? `[${v.map(n => n.toFixed(4)).join(", ")}]`
+                 : (v && v.data ? `[${v.data.map(n => n.toFixed(4)).join(", ")}]`
+                 : String(v))}`
+    ).join("\n");
+    setMessages(prev => [...prev, {
+      role: "execution",
+      content: summary,
+      collapsed: true,
+      code,
+      outputDetail,
+      cycles: result.cycles,
+      timeUs: result.time_us,
+    }]);
+  }, []);
 
   const checkServer = useCallback(async () => {
     try {
@@ -1191,7 +1248,15 @@ export default function NMLChat() {
 
         {messages.map((msg, i) => {
           if (msg.role === "execution") {
-            return <ExecutionResult key={i} content={msg.content} defaultCollapsed={msg.collapsed} />;
+            return <ExecutionResult
+              key={i}
+              content={msg.content}
+              defaultCollapsed={msg.collapsed}
+              code={msg.code}
+              outputDetail={msg.outputDetail}
+              cycles={msg.cycles}
+              timeUs={msg.timeUs}
+            />;
           }
           return (
             <div key={i} style={{

@@ -47,7 +47,7 @@ def rand_name2():
     return random.choice(["result", "output", "y", "prediction", "score", "answer", "out", "target"])
 
 LOSS_NAMES = {0: "MSE", 1: "cross-entropy", 2: "MAE"}
-SYNTAXES = ["classic", "symbolic", "verbose"]
+SYNTAXES = ["classic", "symbolic"]
 
 # ═══════════════════════════════════════════════════════════════
 # 1. TRAIN+INFER — self-training loop
@@ -75,7 +75,8 @@ LD    R3 @w2
 LD    R4 @b2
 LD    R0 @input
 LD    R9 @target
-ALLC  RU #[6] {epochs},{lr},{loss},0,0,0
+LD    RU @train_config
+; @train_config shape=6 data={epochs},{lr},{loss},0,0,0.0001
 TRAIN RU
 INFER R8 R0
 ST    R8 @result
@@ -92,14 +93,15 @@ HALT"""
 ↓  ν  @b2
 ↓  ι  @input
 ↓  ς  @target
-□  RU  #[6]  {epochs},{lr},{loss},0,0,0
-⥁  RU
-⥂  R8  ι
+↓  RU  @train_config
+; @train_config shape=6 data={epochs},{lr},{loss},0,0,0.0001
+⟴  RU
+⟶  R8  ι
 ↑  R8  @result
 ◼"""
         prompt = random.choice([
             f"Write symbolic NML to train with TRAIN+INFER for {epochs} epochs.",
-            f"Symbolic NML: self-train a network using ⥁ (TRAIN) + ⥂ (INFER) with lr={lr}.",
+            f"Symbolic NML: self-train a network using ⟴ (TRAIN) + ⟶ (INFER) with lr={lr}.",
         ])
         pairs.append(pair(prompt, code))
 
@@ -107,18 +109,15 @@ HALT"""
         epochs = rand_epochs()
         lr = rand_lr()
         loss = rand_loss()
-        code = f"""LOAD  R1  @w1
-LOAD  R2  @b1
-LOAD  R3  @w2
-LOAD  R4  @b2
-LOAD  R0  @input
-LOAD  R9  @target
-ALLOCATE  RU  #[6]  {epochs},{lr},{loss},0,0,0
-TRAIN_NETWORK  RU
-INFER_FORWARD  R8  R0
-STORE  R8  @result
-STOP"""
-        prompt = f"Write verbose NML to train a network with TRAIN+INFER for {epochs} epochs."
+        code = f"""LD    R0 @input
+LD    R9 @target
+ALLC  RV [5] 2,8,0,1,0
+ALLC  RU [6] {epochs},{lr},{loss},0,0,0
+TRAIN RU
+INFER R8 R0
+ST    R8 @result
+HALT"""
+        prompt = f"Write NML to train a network with TRAIN+INFER for {epochs} epochs, lr={lr}."
         pairs.append(pair(prompt, code))
 
     return pairs

@@ -6,7 +6,7 @@
 #
 # Models:
 #   Think: nml-think-v2 Q8_0 via llama-server (architecture planning)
-#   Code:  nml-1.5b-instruct-v0.10.0-f16 via llama-server (NML assembly generation)
+#   Code:  nml-1.5b-phase6-v2 F16 via llama-server (95.7%/97.8%/92.4%)
 #
 # Usage:
 #   ./start_agents_llama.sh                       # defaults
@@ -26,7 +26,7 @@ PORT_CODE=8086
 
 # ── Model paths ─────────────────────────────────────────────────────────
 THINK_MODEL="$ROOT/nml-model-training/models/nml-think-v2-merged/nml-think-v2-Q8_0.gguf"
-CODE_MODEL="$ROOT/nml-model-training/output/nml-1.5b-v0.11.0/nml-1.5b-instruct-v0.10.0-20260406-f16.gguf"
+CODE_MODEL="$ROOT/nml-model-training/output/nml-1.5b-phase6-v2/model-f16.gguf"
 
 # ── Defaults ────────────────────────────────────────────────────────────
 LLAMA_SERVER="llama-server"
@@ -51,7 +51,7 @@ while [ $# -gt 0 ]; do
             echo ""
             echo "  --llama PATH         Path to llama-server (default: llama-server on PATH)"
             echo "  --think-model PATH   Think model GGUF (default: nml-think-v2-Q8_0.gguf)"
-            echo "  --code-model PATH    Code model GGUF (default: nml-1.5b-instruct-v0.10.0-f16.gguf)"
+            echo "  --code-model PATH    Code model GGUF (default: nml-1.5b-phase6-v2/model-f16.gguf)"
             echo "  --think-port PORT    Think model port (default: 8084)"
             echo "  --code-port PORT     Code model port (default: 8086)"
             echo "  --server-port PORT   NML server port (default: 8082)"

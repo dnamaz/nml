@@ -154,7 +154,7 @@ def gen_bn():
         inp3 = rand_input()
         out3 = rand_output()
         pairs.append(pair(random.choice(prompts_verb).format(inp=inp3),
-            f"LD {src} @{inp3}\nBATCH_NORM {dst} {src}\nST {dst} @{out3}\nHALT"))
+            f"LD {src} @{inp3}\nBN {dst} {src}\nST {dst} @{out3}\nHALT"))
 
     # 4-operand (with gamma/beta)
     for _ in range(150):
@@ -228,7 +228,7 @@ def gen_drop():
         out3 = rand_output()
         pairs.append(pair(
             random.choice(prompts_verb).format(rate=rate, inp=inp3),
-            f"LD {src} @{inp3}\nDROPOUT {dst} {src} #{rate}\nST {dst} @{out3}\nHALT"))
+            f"LD {src} @{inp3}\nDROP {dst} {src} #{rate}\nST {dst} @{out3}\nHALT"))
 
     # p=0 inference passthrough
     for _ in range(80):
@@ -476,7 +476,7 @@ def gen_wdecay():
         w, _  = rand_weights()
         pairs.append(pair(
             f"Apply weight decay (lambda={decay}) to {w} using verbose NML syntax.",
-            f"LD R1 @{w}\nWEIGHT_DECAY R1 #{decay}\nST R1 @{w}\nHALT"))
+            f"LD R1 @{w}\nWDECAY R1 #{decay}\nST R1 @{w}\nHALT"))
 
     return pairs
 

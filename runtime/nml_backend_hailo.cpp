@@ -50,7 +50,7 @@ static VDevice *hailo_get_vdevice(void) {
 
     const char *dev_id = getenv("HAILO_DEVICE_ID");
     if (dev_id)
-        strncpy(params.device_ids->id, dev_id, HAILO_MAX_DEVICE_ID_LENGTH - 1);
+        snprintf(params.device_ids->id, HAILO_MAX_DEVICE_ID_LENGTH, "%s", dev_id);
 
     auto vdev = VDevice::create(params);
     if (!vdev) return nullptr;
@@ -159,8 +159,7 @@ static int hailo_run_configured(
             return _err("hailo: output read failed");
         }
 
-        strncpy(outputs[written].name, vs.name().c_str(), 63);
-        outputs[written].name[63] = '\0';
+        snprintf(outputs[written].name, 64, "%s", vs.name().c_str());
         outputs[written].data = out_data;
         outputs[written].n    = (int)(frame_bytes / sizeof(float));
         written++;
@@ -186,26 +185,26 @@ const char *nml_hailo_arch(void) {
     if (cached[0]) return cached;
 
     VDevice *vdev = hailo_get_vdevice();
-    if (!vdev) { strncpy(cached, "unknown", sizeof(cached)-1); return cached; }
+    if (!vdev) { snprintf(cached, sizeof(cached), "%s", "unknown"); return cached; }
 
     auto phys = vdev->get_physical_devices();
     if (!phys || phys->empty()) {
-        strncpy(cached, "unknown", sizeof(cached)-1); return cached;
+        snprintf(cached, sizeof(cached), "%s", "unknown"); return cached;
     }
 
     auto arch_exp = phys.value()[0].get()->get_architecture();
-    if (!arch_exp) { strncpy(cached, "unknown", sizeof(cached)-1); return cached; }
+    if (!arch_exp) { snprintf(cached, sizeof(cached), "%s", "unknown"); return cached; }
 
     switch (arch_exp.value()) {
-        case HAILO_ARCH_HAILO8:   strncpy(cached, "hailo8",   sizeof(cached)-1); break;
-        case HAILO_ARCH_HAILO8L:  strncpy(cached, "hailo8l",  sizeof(cached)-1); break;
+        case HAILO_ARCH_HAILO8:   snprintf(cached, sizeof(cached), "%s", "hailo8"); break;
+        case HAILO_ARCH_HAILO8L:  snprintf(cached, sizeof(cached), "%s", "hailo8l"); break;
 #ifdef HAILO_ARCH_HAILO10H
-        case HAILO_ARCH_HAILO10H: strncpy(cached, "hailo10h", sizeof(cached)-1); break;
+        case HAILO_ARCH_HAILO10H: snprintf(cached, sizeof(cached), "%s", "hailo10h"); break;
 #endif
 #ifdef HAILO_ARCH_HAILO15H
-        case HAILO_ARCH_HAILO15H: strncpy(cached, "hailo15h", sizeof(cached)-1); break;
+        case HAILO_ARCH_HAILO15H: snprintf(cached, sizeof(cached), "%s", "hailo15h"); break;
 #endif
-        default: strncpy(cached, "unknown", sizeof(cached)-1); break;
+        default: snprintf(cached, sizeof(cached), "%s", "unknown"); break;
     }
     return cached;
 }

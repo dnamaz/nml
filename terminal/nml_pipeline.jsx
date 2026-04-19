@@ -1,5 +1,6 @@
 import { useState, useRef, useEffect } from "react";
 import promptsData from "./pipeline_prompts.json";
+import systemPromptsData from "../serve/system_prompts.json";
 
 // ── Server config ─────────────────────────────────────────────────────────────
 // Server ports: think model (4B Q6) and code model (1.5B Q4) run separately.
@@ -20,52 +21,61 @@ const THINK_PORT  = _getThinkPort();
 const THINK_BASE  = `http://localhost:${SERVER_PORT}/v1/think`;
 const CODE_BASE   = API_BASE;
 
-const THINK_SYSTEM = `You are an NML v0.10.0 (Neural Machine Language) architecture planner.
+// System prompts loaded from serve/system_prompts.json — edit the JSON to change prompts.
+// Fallback to inline defaults if JSON fails to load.
+const THINK_SYSTEM = systemPromptsData?.think?.prompt || `You are an NML v0.10.0 (Neural Machine Language) architecture planner.
 NML is an 89-opcode tensor register machine with 32 registers (R0-RV).
 Translate the user's request into the SIMPLEST possible NML program. Do not add features, layers, or complexity beyond what was asked.
 
 CRITICAL: Match complexity to the request.
 - "add two tensors" → 3-4 instructions (LD, MADD, ST, HALT)
 - "dot product and scale" → 4-5 instructions (LD, SDOT, SCLR, ST, HALT)
-- "train a network" → use TRAIN+INFER (only when training is explicitly requested)
-Do NOT use TRAIN, INFER, or training opcodes unless the user specifically asks to train.
+- "train a network" → use TRAIN+INFER with ALLC for config tensors
+Do NOT use training opcodes (TRAIN, INFER, LOSS, BKWD, WUPD) unless the user specifically asks to train.
 
-Your plan MUST include:
+Your plan MUST include these 3 sections. Be concrete about shapes and numbers. Do NOT write NML opcodes — the code model handles that. Your job is the architecture and data design.
 
-1. DATA FILE — every named tensor the program needs, in .nml.data format.
-   For each tensor explain what it holds and why.
-   Use exact @name shape=rows,cols format so it can be copied directly.
-   Example:
-   @input      shape=1,4   ; one sample, 4 features (temperature, pressure, vibration, speed)
-   @weights    shape=4,1   ; learned weights connecting 4 inputs to 1 output
-   @bias       shape=1,1   ; output bias (initialize to 0.0)
-   @target     shape=1,1   ; expected output for training (e.g., failure probability)
+1. DATA FILE — every tensor needed, with exact shapes:
+@name  shape=rows,cols  ; what it holds
+Example:
+@input   shape=100,4   ; 100 samples, 4 features
+@labels  shape=100,1   ; binary labels
 
-2. REGISTER LAYOUT — which register holds what.
-   Example: R0=input, R1=weights, R2=result
+2. ARCHITECTURE — network structure for training tasks:
+- Layers, sizes, activations (e.g., "2 layers: 4→8 ReLU → 1 sigmoid")
+- Loss type (MSE, cross-entropy)
+- Training config: epochs, learning rate, optimizer (SGD or Adam)
+- Whether to use BN, dropout, early stopping
 
-3. INSTRUCTION SEQUENCE — exact opcodes in order.
-   Example:
-   LD    R0 @input
-   LD    R1 @weights
-   SDOT  R2 R0 R1
-   ST    R2 @result
-   HALT
+3. REGISTER LAYOUT — which register holds what:
+R0=training input, R9=labels, RV=architecture, RU=training config, R8=predictions
 
 Opcode quick reference:
   LD/ST: memory load/store with @name
+  ALLC: allocate tensor (ALLC Rd [rows,cols] val1,val2,... OR ALLC Rd [size] val1,...)
+  LEAF: load immediate constant (LEAF Rd #value)
   MADD/MSUB/EMUL/EDIV: element-wise arithmetic (3 registers)
   SADD/SSUB/SDIV/SCLR: scalar operations (Rd Rs #imm)
   MMUL: matrix multiply [M,K]×[K,N] (3 registers, never immediates)
   SDOT: dot product (3 registers)
   RELU/SIGM/TANH/GELU/SOFT: activations (2 registers)
   CLMP: clamp (Rd Rs #min #max)
-  TRAIN: config-driven training (TRAIN RU [@input @labels]) — RV=arch, RU=config[epochs,lr,optimizer,print_every,patience,min_delta]
-  INFER: forward pass only (INFER Rd R_input) — uses RV arch + R1-R6 weights from TRAIN
-  LOSS: loss function (Rd Rpred Rlabel #type)
-  BKWD: backward pass | WUPD: weight update (Rw Rgrad Rlr)
+  TRAIN: config-driven training (TRAIN RU [@input @labels])
+  INFER: forward pass only (INFER Rd R_input) — uses RV arch + R1-R6 weights
+  TLOG: set print interval (TLOG #n) before TRAIN call
+  LOSS: loss function (Rd Rpred Rlabel #type) | BKWD: backward pass | WUPD: weight update
   CONV/POOL/ATTN/NORM/EMBD: vision/transformer ops
+  BN: batch normalization (BN Rd Rs [Rgamma [Rbeta]])
+  DROP: inverted dropout (DROP Rd Rs #rate) — use #0.0 to disable at inference
   HALT: must be last instruction
+
+Training pattern:
+  ALLC  RV [5] 2,8,0,1,0      ; architecture: 2 layers, hidden=8 ReLU, output=1 linear
+  ALLC  RU [6] 1000,0.01,1,0,0,0  ; config: 1000 epochs, lr=0.01, Adam
+  LD    R0 @input
+  LD    R9 @labels
+  TRAIN RU                     ; trains, weights stored in R1-R6
+  INFER R8 R0                  ; forward pass on input, predictions in R8
 
 Data type constraints:
 - Most opcodes operate on f32 (float) tensors
@@ -90,10 +100,10 @@ Rules:
 - Always end with HALT
 - Keep it minimal. Fewer instructions = better.`;
 
-const CODE_SYSTEM = `You are an NML (Neural Machine Language) assembler. Output only valid NML assembly code. Do not include explanations, markdown, or commentary.
+const CODE_SYSTEM = systemPromptsData?.code?.prompt || `You are an NML (Neural Machine Language) assembler. Output only valid NML assembly code. Do not include explanations, markdown, or commentary.
 
 NML opcode reference (Rd=dest, Rs=source, #imm=immediate):
-Memory:    LD Rd @name | ST Rs @name | ALLC Rd #shape | MOV Rd Rs
+Memory:    LD Rd @name | ST Rs @name | ALLC Rd [shape] val1,val2,... | MOV Rd Rs | LEAF Rd #val
 Arithmetic: MADD Rd Rs1 Rs2 | MSUB Rd Rs1 Rs2 | EMUL Rd Rs1 Rs2 | EDIV Rd Rs1 Rs2
             SADD Rd Rs #imm | SSUB Rd Rs #imm | SDIV Rd Rs #imm | SCLR Rd Rs #imm
 Matrix:    MMUL Rd Rs1 Rs2 | SDOT Rd Rs1 Rs2 | TRNS Rd Rs | RSHP Rd Rs #shape
@@ -101,7 +111,7 @@ Activation: RELU Rd Rs | SIGM Rd Rs | TANH Rd Rs | GELU Rd Rs | SOFT Rd Rs
 Vision:    CONV Rd Rs Rkernel #stride #pad | POOL Rd Rs #size #stride | UPSC Rd Rs #factor | PADZ Rd Rs #amount
 Transformer: ATTN Rd Rq Rk Rv | NORM Rd Rs Rgamma Rbeta | EMBD Rd Rtable Rindex
 Reduction: RDUC Rd Rs #dim #mode | CLMP Rd Rs #min #max | WHER Rd Rcond Rs1 Rs2 | CMPR Rd Rs #op #thresh
-Training:  TRAIN RU [@data @labels] | INFER Rd R_input | LOSS Rd Rpred Rlabel #type | BKWD Rgrad Ract Rloss
+Training:  TRAIN RU [@data @labels] | INFER Rd R_input | TLOG #n | LOSS Rd Rpred Rlabel #type | BKWD Rgrad Ract Rloss
            WUPD Rw Rgrad Rlr | BN Rd Rs Rgamma Rbeta | DROP Rd Rs #rate | WDECAY Rd #lambda
 Backward:  RELUBK/SIGMBK/TANHBK/GELUBK/SOFTBK Rd Rgrad Rin (3 ops)
            MMULBK Rd_di Rd_dw Rgrad Rin Rw | CONVBK Rd_di Rd_dk Rgrad Rin Rk (5 ops)
@@ -190,12 +200,138 @@ function highlightNML(text) {
 }
 
 
+/**
+ * Parse think model's ARCHITECTURE section into concrete NML setup lines.
+ * "3 layers: 3->16 ReLU -> 8 sigmoid -> 2 outputs" becomes:
+ *   ALLC RV [7] 3,16,0,8,1,2,4
+ *   ALLC RU [6] 50,0.001,1,0,0,0
+ *   LD R0 @input
+ *   LD R9 @labels
+ */
+function architectureToNML(thinkText) {
+  const lines = [];
+
+  // Parse layer description: "N layers: X->Y act -> Z act -> W output"
+  const archMatch = thinkText.match(/(\d+)\s*layers?:\s*(.+?)(?:\n|$)/i);
+  if (!archMatch) return "";
+
+  const nLayers = parseInt(archMatch[1]);
+  const layerDesc = archMatch[2];
+
+  // Parse each layer: "16 ReLU", "8 sigmoid", "2 output", "1 linear"
+  const actMap = { relu: 0, sigmoid: 1, sigm: 1, tanh: 2, gelu: 3, linear: 4, output: 4, outputs: 4 };
+  const layerParts = layerDesc.split(/\s*->\s*/);
+  // First part might be just input dim "3->16 ReLU" or "3 -> 16 ReLU"
+  const rvValues = [nLayers];
+  for (let i = 1; i < layerParts.length; i++) {
+    const m = layerParts[i].match(/(\d+)\s*(\w+)?/);
+    if (m) {
+      const size = parseInt(m[1]);
+      const actName = (m[2] || "linear").toLowerCase();
+      const actCode = actMap[actName] ?? 4;
+      rvValues.push(size, actCode);
+    }
+  }
+
+  if (rvValues.length >= 3) {
+    lines.push(`; Architecture: ${archMatch[2].trim()}`);
+    lines.push(`ALLC  RV [${rvValues.length}] ${rvValues.join(",")}`);
+  }
+
+  // Parse training config: epochs, lr, optimizer
+  let epochs = 100, lr = 0.01, optCode = 1; // defaults: 100 epochs, 0.01 lr, Adam
+  const epochsMatch = thinkText.match(/epochs?\s*[=:]\s*(\d+)/i);
+  if (epochsMatch) epochs = parseInt(epochsMatch[1]);
+  const lrMatch = thinkText.match(/lr\s*[=:]\s*([\d.]+)/i) || thinkText.match(/learning.?rate\s*[=:]\s*([\d.]+)/i);
+  if (lrMatch) lr = parseFloat(lrMatch[1]);
+  const optMatch = thinkText.match(/optimizer\s*[=:]\s*(\w+)/i);
+  if (optMatch) optCode = optMatch[1].toLowerCase() === "sgd" ? 0 : 1;
+
+  lines.push(`ALLC  RU [6] ${epochs},${lr},${optCode},0,0,0`);
+
+  // Parse data tensors from DATA FILE section
+  const dataSection = thinkText.match(/DATA FILE[\s\S]*?(?=ARCHITECTURE|REGISTER|$)/i);
+  if (dataSection) {
+    const tensorRefs = [...dataSection[0].matchAll(/@(\w+)\s+(\d+),(\d+)/g)];
+    for (const ref of tensorRefs) {
+      const name = ref[1];
+      if (/label|target|flag/i.test(name)) {
+        lines.push(`LD    R9 @${name}`);
+      } else if (/input|data|feature|count|record/i.test(name)) {
+        lines.push(`LD    R0 @${name}`);
+      }
+    }
+  }
+
+  // Add weight register loads based on layer count
+  const weightPairs = Math.min(nLayers, 3); // max 3 pairs (R1-R6)
+  for (let i = 0; i < weightPairs; i++) {
+    lines.push(`LD    R${1 + i * 2} @w${i + 1}`);
+    lines.push(`LD    R${2 + i * 2} @b${i + 1}`);
+  }
+
+  lines.push("TRAIN RU");
+  lines.push("INFER R8 R0");
+  lines.push("ST    R8 @predictions");
+  lines.push("HALT");
+
+  return lines.join("\n");
+}
+
+function scrubToolCallArtifacts(text) {
+  // Qwen3's tool-calling pretraining leaks through when think is asked for
+  // structured register layouts. Strip the tags, drop JSON fragments, and
+  // rewrite register layout lines whose LHS isn't a valid NML register.
+  if (!text) return text;
+
+  // 1. Strip literal tool-call tags (may appear as `<tool_call>=input`).
+  let out = text.replace(/<\/?tool_call>|<\/?tool_response>|<\/?tools>/g, "");
+
+  // 2. Drop JSON fragments Qwen3 sometimes emits ({"name": ..., "arguments": ...}).
+  out = out.replace(/\{[^{}]*"(?:name|arguments)"\s*:[^{}]*\}/g, "");
+
+  // 3. Scrub REGISTER LAYOUT: keep only lines whose LHS is a valid register.
+  //    Matches R0–R9, RA–RV, lowercase variants, and trailing/leading spaces.
+  out = out.replace(
+    /(REGISTER LAYOUT\s*:?\s*\n)([\s\S]*?)(\n\s*\n|\n(?=\d+\.|[A-Z]{2,}\s*:)|$)/i,
+    (_, hdr, body, tail) => {
+      const kept = body.split("\n").map(line => {
+        const trimmed = line.trim();
+        if (!trimmed) return line;
+        // Match `R<id>=...` or `R<id>: ...` or `- R<id>=...`
+        const m = trimmed.match(/^[-*•]?\s*(R[0-9A-Va-v])\s*[=:]\s*(.+)$/);
+        if (m) return `  ${m[1].toUpperCase()}=${m[2]}`;
+        return null;
+      }).filter(Boolean).join("\n");
+      return hdr + (kept || "  (layout omitted)") + tail;
+    }
+  );
+
+  return out;
+}
+
 function extractThinkContent(text) {
+  // Full <think>...</think> block — extract content inside
   const full = text.match(/<think>([\s\S]*?)<\/think>/);
-  if (full) return full[1].trim();
-  const closing = text.match(/^([\s\S]*?)<\/think>/);
-  if (closing) return closing[1].trim();
-  return text.trim();
+  let body;
+  if (full) {
+    // If there's content AFTER </think>, use that (it's the actual plan)
+    const afterThink = text.slice(text.indexOf("</think>") + 8).trim();
+    body = afterThink || full[1].trim();
+  } else {
+    // Closing </think> only — take everything before it
+    const closing = text.match(/^([\s\S]*?)<\/think>/);
+    if (closing) {
+      const afterThink = text.slice(text.indexOf("</think>") + 8).trim();
+      body = afterThink || closing[1].trim();
+    } else if (text.includes("<think>")) {
+      // Opening <think> without closing — strip it (model hit token limit mid-think)
+      body = text.replace(/<think>\s*/g, "").trim();
+    } else {
+      body = text.trim();
+    }
+  }
+  return scrubToolCallArtifacts(body);
 }
 
 function generateDataTemplate(adviseText, thinkText, promptText) {
@@ -536,6 +672,13 @@ export default function NMLPipeline() {
   const [validStatus, setValidStatus]     = useState(null);  // null | {valid, attempts, stage, errors, history}
   const [validLoading, setValidLoading]   = useState(false);
 
+  // Prompt inspector modal
+  const [promptModal, setPromptModal]     = useState(null); // null | { label, prompt, editable }
+  const [editedPrompt, setEditedPrompt]   = useState("");
+  // Mutable system prompts (edits persist for this session)
+  const [thinkSystemPrompt, setThinkSystemPrompt] = useState(THINK_SYSTEM);
+  const [codeSystemPrompt, setCodeSystemPrompt]   = useState(CODE_SYSTEM);
+
   const textareaRef = useRef(null);
 
   const DATA_TEMPLATE = `; .nml.data — named tensor definitions
@@ -615,10 +758,18 @@ export default function NMLPipeline() {
         ],
         max_tokens: maxTokens,
         stream: false,
+        repetition_penalty: 1.1,
       };
       if (model) payload.model = model;
 
-      const r = await fetch(`${base}/chat/completions`, {
+      // Log the request
+      const endpoint = `${base}/chat/completions`;
+      console.group(`[NML Pipeline] ${endpoint}`);
+      console.log("System prompt:", system.slice(0, 200) + (system.length > 200 ? "..." : ""));
+      console.log("User message:", userMsg.slice(0, 500) + (userMsg.length > 500 ? "..." : ""));
+      console.log("Max tokens:", maxTokens);
+
+      const r = await fetch(endpoint, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(payload),
@@ -626,11 +777,22 @@ export default function NMLPipeline() {
       if (!r.ok) throw new Error(`HTTP ${r.status}`);
       const data = await r.json();
       const msg = data.choices?.[0]?.message || {};
-      // Ollama think models put reasoning in a separate field
-      const text = msg.content || msg.reasoning || "";
+      const usage = data.usage || {};
+      // Qwen3 with --reasoning on: content = answer, reasoning_content = thinking
+      // Ollama: content = answer, reasoning = thinking
+      // Some servers concatenate both into content with <think> tags
+      const text = msg.content || msg.reasoning_content || msg.reasoning || "";
+
+      console.log("Response content:", (msg.content || "").slice(0, 300));
+      console.log("Response reasoning:", (msg.reasoning_content || msg.reasoning || "").slice(0, 300));
+      console.log("Usage:", usage);
+      console.groupEnd();
+
       setOut(text);
       return JSON.stringify(msg);  // return full message for reasoning extraction
     } catch (e) {
+      console.error(`[NML Pipeline] Error:`, e.message);
+      console.groupEnd();
       setError(`Error: ${e.message}`);
       return null;
     } finally {
@@ -642,13 +804,29 @@ export default function NMLPipeline() {
     // Ollama think models need the model name; detect by port
     const isOllama = THINK_PORT === "11434" || THINK_PORT === 11434;
     const model = isOllama ? "qwen3.5:4b" : undefined;  // base model — trained nml-think GGUF has tokenizer issues
-    const raw = await callModel(THINK_BASE, THINK_SYSTEM, p, setThinkRaw, setThinkLoading, setThinkError, 1500, model);
+    const raw = await callModel(THINK_BASE, thinkSystemPrompt, p, setThinkRaw, setThinkLoading, setThinkError, 4096, model);
     if (raw) {
-      // Ollama returns {content, reasoning} — extract reasoning if content is empty
+      // Handle different reasoning response formats:
+      // - llama-server --reasoning on: {content: "answer", reasoning_content: "thinking"}
+      // - Ollama: {content: "answer", reasoning: "thinking"}
+      // - Legacy: content has <think>...</think> inline
       try {
         const msg = JSON.parse(raw);
-        const reasoning = msg.reasoning || msg.content || raw;
-        setThinkOut(extractThinkContent(reasoning));
+        // Prefer content (the actual plan) over reasoning (internal thought)
+        // If content is empty or just whitespace, fall back to reasoning
+        const content = (msg.content || "").trim();
+        const reasoning = (msg.reasoning_content || msg.reasoning || "").trim();
+
+        if (content) {
+          setThinkOut(extractThinkContent(content));
+        } else if (reasoning) {
+          setThinkOut(extractThinkContent(reasoning));
+        } else {
+          setThinkOut(extractThinkContent(raw));
+        }
+
+        // Show raw thinking in the raw panel if available
+        if (reasoning) setThinkRaw(reasoning);
       } catch {
         setThinkOut(extractThinkContent(raw));
       }
@@ -657,7 +835,7 @@ export default function NMLPipeline() {
   };
 
   const runCode = async (userMsg) => {
-    await callModel(CODE_BASE, CODE_SYSTEM, userMsg, setCodeOut, setCodeLoading, setCodeError, 600);
+    await callModel(CODE_BASE, codeSystemPrompt, userMsg, setCodeOut, setCodeLoading, setCodeError, 1024);
   };
 
   const runExecute = async (code) => {
@@ -685,7 +863,7 @@ export default function NMLPipeline() {
 
   const runValidated = async (codePrompt) => {
     const MAX_RETRIES = 3;
-    const MAX_TOKENS = 600;
+    const MAX_TOKENS = 1024;
     setValidLoading(true);
     setValidStatus(null);
     setCodeOut("");
@@ -695,7 +873,7 @@ export default function NMLPipeline() {
     const addLog = (line) => { log += line + "\n"; setCodeOut(log); };
 
     const messages = [
-      { role: "system", content: CODE_SYSTEM },
+      { role: "system", content: codeSystemPrompt },
       { role: "user",   content: codePrompt },
     ];
 
@@ -709,7 +887,7 @@ export default function NMLPipeline() {
         const genR = await fetch(`${CODE_BASE}/chat/completions`, {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ messages, max_tokens: MAX_TOKENS, stream: false }),
+          body: JSON.stringify({ messages, max_tokens: MAX_TOKENS, stream: false, repetition_penalty: 1.1 }),
         });
         if (!genR.ok) throw new Error(`Code model HTTP ${genR.status}`);
         const genData = await genR.json();
@@ -717,6 +895,11 @@ export default function NMLPipeline() {
 
         let code = rawText.replace(/<think>[\s\S]*?<\/think>/g, "");
         code = code.replace(/```[a-z]*\n?|```/g, "").trim();
+        // Truncate at first HALT — model sometimes generates multiple programs
+        const haltIdx = code.search(/^HALT\s*$/m);
+        if (haltIdx >= 0) {
+          code = code.slice(0, haltIdx + 4).trim();
+        }
 
         log = log.replace(/; ── Attempt \d+\/\d+ ── Generating\.\.\.\n$/, "");
         addLog(`; ── Attempt ${attempt}/${MAX_RETRIES} ──`);
@@ -832,25 +1015,102 @@ export default function NMLPipeline() {
 
     // Stage 0: Advise — get ML algorithm recommendation
     const adviceData = await runAdvise(prompt);
-    let adviceContext = "";
+    let adviceContext = "";   // For think model: ML strategy only, no NML opcodes
+    let adviceNmlHints = "";  // For code model: concrete NML specifics
     if (adviceData) {
       if (adviceData.advice) {
-        adviceContext = adviceData.advice.slice(0, 600);
+        const advice = adviceData.advice;
+
+        // === For THINK: problem type, algorithm, tensor shapes, architecture (no opcodes) ===
+        const thinkParts = [];
+        const probMatch = advice.match(/(?:PROBLEM TYPE|Problem Type)[^:]*:\s*(.+?)(?:\n|$)/);
+        if (probMatch) thinkParts.push(`Problem: ${probMatch[1].trim().slice(0, 100)}`);
+        const algoMatch = advice.match(/(?:ALGORITHM|Algorithm)[^:]*:\s*(.+?)(?:\n|$)/);
+        if (algoMatch) thinkParts.push(`Algorithm: ${algoMatch[1].trim().slice(0, 200)}`);
+        // Pull tensor shapes (@name shape=...)
+        const shapes = [...advice.matchAll(/@(\w+)\s+.*?shape[=:]\s*([^\s,|]+)/g)];
+        if (shapes.length) thinkParts.push(`Tensors: ${shapes.map(m => `@${m[1]} shape=${m[2]}`).join(", ")}`);
+        // Pull architecture description (plain text, not RV notation)
+        const archText = advice.match(/(?:ARCHITECTURE|Architecture)[^:]*:\s*(.+?)(?:\n\n|$)/s);
+        if (archText) thinkParts.push(`Architecture: ${archText[1].trim().slice(0, 300)}`);
+
+        adviceContext = thinkParts.length > 0
+          ? thinkParts.join("\n")
+          : advice.slice(0, 400);
+
+        // === For CODE: concrete RV, RU, opcodes (injected directly to code model) ===
+        const codeParts = [];
+        const archMatch = advice.match(/RV\s*[=←]\s*\[[\d,.\s]+\]/);
+        if (archMatch) codeParts.push(`Architecture: ${archMatch[0]}`);
+        const cfgMatch = advice.match(/RU\s*[=←]\s*\[[\d,.\s]+\]/);
+        if (cfgMatch) codeParts.push(`Config: ${cfgMatch[0]}`);
+        if (shapes.length) codeParts.push(`Tensors: ${shapes.map(m => `@${m[1]} shape=${m[2]}`).join(", ")}`);
+        if (codeParts.length > 0) {
+          adviceNmlHints = `\nAdvisor NML specifics (use these exact values):\n${codeParts.join("\n")}`;
+        }
+
       } else if (adviceData.recommendation) {
-        adviceContext = `Algorithm: ${adviceData.recommendation}. ${adviceData.why} NML pattern: ${adviceData.nml_pattern}`;
+        adviceContext = `Algorithm: ${adviceData.recommendation}. ${adviceData.why}`;
+        adviceNmlHints = adviceData.nml_pattern ? `\nNML pattern: ${adviceData.nml_pattern}` : "";
       }
     }
 
-    // Stage 1: Think — enrich with advisor context
+    console.group("[NML Pipeline] Stage 0: Advisor");
+    console.log("Advisor → Think (ML strategy):", adviceContext || "(none)");
+    console.log("Advisor → Code (NML hints):", adviceNmlHints || "(none)");
+    console.groupEnd();
+
+    // Stage 1: Think — enrich with structured advisor context
     const thinkPrompt = adviceContext
-      ? `${prompt}\n\nML Advisor recommendation:\n${adviceContext}`
+      ? `${prompt}\n\nAdvisor context:\n${adviceContext}`
       : prompt;
+
+    console.group("[NML Pipeline] Stage 1: Think");
+    console.log("Advisor → Think context:", adviceContext || "(none)");
+    console.log("Full think prompt:", thinkPrompt);
+    console.groupEnd();
+
     const raw = await runThink(thinkPrompt);
     if (!raw) return;
 
-    // Stage 2: Code — validated generation
+    // Stage 2: Code — build prompt from think plan + advisor NML specifics
     const reasoning = extractThinkContent(raw);
-    const codePrompt = `Generate NML assembly for: ${prompt}\n\nFollow this plan exactly — do not add extra operations:\n${reasoning.slice(0, 1000)}`;
+    console.group("[NML Pipeline] Stage 2: Code");
+    console.log("Think raw length:", raw.length);
+    console.log("Extracted reasoning:", reasoning.slice(0, 500) + (reasoning.length > 500 ? "..." : ""));
+    console.log("Advisor NML hints:", adviceNmlHints || "(none)");
+
+    // Extract structured plan from think output
+    let codePlan = reasoning;
+    const instrMatch = reasoning.match(/(?:INSTRUCTION SEQUENCE|Instructions?:?)\s*\n([\s\S]*?)(?:\n\n|\n(?=[A-Z]{2,})|$)/i);
+    const dataMatch = reasoning.match(/(?:DATA FILE|Data:?|\.nml\.data)\s*\n([\s\S]*?)(?:\n\n|\n(?=[A-Z]{2,})|$)/i);
+    const regMatch = reasoning.match(/(?:REGISTER LAYOUT|Registers?:?)\s*\n?(.*?)(?:\n\n|\n(?=[A-Z]{2,})|$)/i);
+
+    if (instrMatch) {
+      const sections = [];
+      if (regMatch) sections.push(`Registers: ${regMatch[1].trim()}`);
+      if (dataMatch) sections.push(`Data file:\n${dataMatch[1].trim()}`);
+      sections.push(`Instructions:\n${instrMatch[1].trim()}`);
+      codePlan = sections.join("\n\n");
+    }
+
+    // Clean up think output
+    codePlan = codePlan
+      .replace(/\bTNET\b/g, "TRAIN")
+      .replace(/\bTNDEEP\b/g, "TRAIN")
+      .replace(/\d*\.\s*REGISTER LAYOUT[\s\S]*?(?=\n\d+\.|$)/i, "")
+      .replace(/<tool_call>|<tool_response>/g, "")
+      .trim();
+
+    // If the think plan has an ARCHITECTURE section, generate concrete NML
+    // This deterministic translation is more reliable than the model guessing
+    const generatedNML = architectureToNML(codePlan);
+    const codePrompt = generatedNML
+      ? `${prompt}\n\n${generatedNML}`
+      : `${prompt}\n\n${codePlan}`;
+    console.log("Code prompt:", codePrompt.slice(0, 800));
+    console.groupEnd();
+
     const codeResult = await runValidated(codePrompt);
 
     // Stage 3: Auto-generate data template from code tensor references
@@ -871,7 +1131,26 @@ export default function NMLPipeline() {
 
   const sendToCode = async () => {
     if (!thinkOut) return;
-    const codePrompt = `Generate NML assembly for: ${prompt}\n\nFollow this plan exactly — do not add extra operations:\n${thinkOut.slice(0, 1000)}`;
+    // Extract structured plan from think output
+    let codePlan = thinkOut;
+    const instrMatch = thinkOut.match(/(?:INSTRUCTION SEQUENCE|Instructions?:?)\s*\n([\s\S]*?)(?:\n\n|\n(?=[A-Z]{2,})|$)/i);
+    const dataMatch = thinkOut.match(/(?:DATA FILE|Data:?|\.nml\.data)\s*\n([\s\S]*?)(?:\n\n|\n(?=[A-Z]{2,})|$)/i);
+    const regMatch = thinkOut.match(/(?:REGISTER LAYOUT|Registers?:?)\s*\n?(.*?)(?:\n\n|\n(?=[A-Z]{2,})|$)/i);
+    if (instrMatch) {
+      const sections = [];
+      if (regMatch) sections.push(`Registers: ${regMatch[1].trim()}`);
+      if (dataMatch) sections.push(`Data file:\n${dataMatch[1].trim()}`);
+      sections.push(`Instructions:\n${instrMatch[1].trim()}`);
+      codePlan = sections.join("\n\n");
+    }
+    codePlan = codePlan
+      .replace(/\bTNET\b/g, "TRAIN").replace(/\bTNDEEP\b/g, "TRAIN")
+      .replace(/<tool_call>|<tool_response>/g, "")
+      .trim();
+    const generatedNML = architectureToNML(codePlan);
+    const codePrompt = generatedNML
+      ? `${prompt}\n\n${generatedNML}`
+      : `${prompt}\n\n${codePlan}`;
     const codeResult = await runValidated(codePrompt);
     if (codeResult?.valid && codeResult.code) {
       const contextText = [adviseOut || "", thinkOut || "", prompt].join("\n");
@@ -929,6 +1208,27 @@ export default function NMLPipeline() {
             <div style={{ fontSize: 15, fontWeight: 700, color: "#e6edf3" }}>NML Pipeline</div>
             <div style={{ fontSize: 11, color: "#8b949e" }}>Advise → Think → Code → Execute &nbsp;·&nbsp; 89 opcodes &nbsp;·&nbsp; v0.10.0</div>
           </div>
+          <button onClick={() => {
+            setEditedPrompt(systemPromptsData?.advisor?.prompt || "(advisor prompt loaded server-side)");
+            setPromptModal({ key: "advisor", label: "Advisor", color: "#d29922" });
+          }} style={{
+            background: "none", border: "1px solid #30363d", borderRadius: 4,
+            color: "#e3b341", fontSize: 11, cursor: "pointer", padding: "4px 10px",
+          }}>Advisor Prompt</button>
+          <button onClick={() => {
+            setEditedPrompt(thinkSystemPrompt);
+            setPromptModal({ key: "think", label: "Think Model", color: "#388bfd" });
+          }} style={{
+            background: "none", border: "1px solid #30363d", borderRadius: 4,
+            color: "#79b8ff", fontSize: 11, cursor: "pointer", padding: "4px 10px",
+          }}>Think Prompt</button>
+          <button onClick={() => {
+            setEditedPrompt(codeSystemPrompt);
+            setPromptModal({ key: "code", label: "Code Model", color: "#3fb950" });
+          }} style={{
+            background: "none", border: "1px solid #30363d", borderRadius: 4,
+            color: "#56d364", fontSize: 11, cursor: "pointer", padding: "4px 10px",
+          }}>Code Prompt</button>
           <button onClick={() => setShowVersions(v => !v)} style={{
             background: showVersions ? "#388bfd22" : "none",
             border: `1px solid ${showVersions ? "#388bfd" : "#30363d"}`,
@@ -997,8 +1297,26 @@ export default function NMLPipeline() {
               style={btnStyle("#d29922", !prompt.trim() || adviseLoading)}>
               Advise
             </button>
+            <button onClick={async () => {
+              const raw = await runThink(prompt);
+              if (!raw) return;
+              const reasoning = extractThinkContent(raw);
+              let codePlan = reasoning
+                .replace(/\bTNET\b/g, "TRAIN").replace(/\bTNDEEP\b/g, "TRAIN")
+                .replace(/\d*\.\s*REGISTER LAYOUT[\s\S]*?(?=\n\d+\.|$)/i, "")
+                .replace(/<tool_call>|<tool_response>/g, "")
+                .trim();
+              const generatedNML = architectureToNML(codePlan);
+              const codePrompt = generatedNML
+                ? `${prompt}\n\n${generatedNML}`
+                : `${prompt}\n\n${codePlan}`;
+              await runValidated(codePrompt);
+            }} disabled={!prompt.trim() || thinkLoading || codeLoading}
+              style={btnStyle("#1f6feb", !prompt.trim() || thinkLoading || codeLoading)}>
+              Think → Code
+            </button>
             <button onClick={() => runThink(prompt)} disabled={!prompt.trim() || thinkLoading}
-              style={btnStyle("#1f6feb", !prompt.trim() || thinkLoading)}>
+              style={btnStyle("#1f6feb44", !prompt.trim() || thinkLoading)}>
               Think
             </button>
             <button
@@ -1077,7 +1395,18 @@ export default function NMLPipeline() {
                     <>
                       <button onClick={() => navigator.clipboard?.writeText(adviseOut)} style={smallBtn(false)}>Copy</button>
                       <button onClick={() => {
-                        const thinkPrompt = `${prompt}\n\nML Advisor recommendation:\n${adviseOut.slice(0, 600)}`;
+                        // Extract structured NML-actionable parts from advisor
+                        const parts = [];
+                        const archM = adviseOut.match(/RV\s*[=←]\s*\[[\d,.\s]+\]/);
+                        if (archM) parts.push(`Architecture: ${archM[0]}`);
+                        const cfgM = adviseOut.match(/RU\s*[=←]\s*\[[\d,.\s]+\]/);
+                        if (cfgM) parts.push(`Config: ${cfgM[0]}`);
+                        const ops = adviseOut.match(/\b(TRAIN|INFER|MMUL|MADD|RELU|SIGM|TANH|GELU|SOFT|LOSS|BKWD|WUPD|CONV|POOL|ATTN|NORM|BN|DROP|ALLC)\b/g);
+                        if (ops) parts.push(`Opcodes: ${[...new Set(ops)].join(", ")}`);
+                        const shapes = [...adviseOut.matchAll(/@(\w+)\s+.*?shape[=:]\s*([^\s,|]+)/g)];
+                        if (shapes.length) parts.push(`Tensors: ${shapes.map(m => `@${m[1]} shape=${m[2]}`).join(", ")}`);
+                        const ctx = parts.length > 0 ? parts.join("\n") : adviseOut.slice(0, 400);
+                        const thinkPrompt = `${prompt}\n\nAdvisor context:\n${ctx}`;
                         runThink(thinkPrompt);
                         setOpenDrawer("think");
                       }} disabled={thinkLoading}
@@ -1264,6 +1593,79 @@ export default function NMLPipeline() {
           </div>
         </div>
       </div>
+
+      {/* ── Prompt Inspector Modal ── */}
+      {promptModal && (
+        <div style={{
+          position: "fixed", inset: 0, background: "rgba(0,0,0,0.7)",
+          display: "flex", alignItems: "center", justifyContent: "center", zIndex: 1000,
+        }} onClick={() => setPromptModal(null)}>
+          <div style={{
+            width: "80%", maxWidth: 900, maxHeight: "85vh",
+            background: "#161b22", border: "1px solid #30363d", borderRadius: 10,
+            display: "flex", flexDirection: "column", overflow: "hidden",
+          }} onClick={e => e.stopPropagation()}>
+            {/* Modal header */}
+            <div style={{
+              padding: "14px 20px", borderBottom: "1px solid #30363d",
+              display: "flex", alignItems: "center", gap: 12,
+            }}>
+              <div style={{
+                width: 10, height: 10, borderRadius: "50%",
+                background: promptModal.color || "#388bfd",
+              }} />
+              <div style={{ flex: 1, fontWeight: 700, fontSize: 14, color: "#e6edf3" }}>
+                {promptModal.label} — System Prompt
+              </div>
+              <button onClick={() => {
+                const defaults = { advisor: systemPromptsData?.advisor?.prompt || "", think: THINK_SYSTEM, code: CODE_SYSTEM };
+                if (promptModal.key === "think") setThinkSystemPrompt(defaults.think);
+                if (promptModal.key === "code") setCodeSystemPrompt(defaults.code);
+                setEditedPrompt(defaults[promptModal.key] || "");
+              }} style={{
+                background: "none", border: "1px solid #30363d", borderRadius: 4,
+                color: "#8b949e", fontSize: 11, cursor: "pointer", padding: "4px 10px",
+              }}>Reset to Default</button>
+              <button onClick={() => setPromptModal(null)} style={{
+                background: "none", border: "none", color: "#8b949e",
+                fontSize: 18, cursor: "pointer", padding: "0 4px",
+              }}>×</button>
+            </div>
+            {/* Modal body — editable textarea */}
+            <div style={{ flex: 1, overflow: "auto", padding: 0 }}>
+              <textarea
+                value={editedPrompt}
+                onChange={e => {
+                  setEditedPrompt(e.target.value);
+                  if (promptModal.key === "think") setThinkSystemPrompt(e.target.value);
+                  if (promptModal.key === "code") setCodeSystemPrompt(e.target.value);
+                }}
+                style={{
+                  width: "100%", height: "100%", minHeight: 400,
+                  background: "#0d1117", color: "#c9d1d9", border: "none",
+                  padding: "14px 20px", fontSize: 12, fontFamily: "ui-monospace, monospace",
+                  lineHeight: 1.6, resize: "none", outline: "none",
+                }}
+                spellCheck={false}
+              />
+            </div>
+            {/* Modal footer */}
+            <div style={{
+              padding: "10px 20px", borderTop: "1px solid #30363d",
+              display: "flex", alignItems: "center", gap: 12,
+              background: "#161b22", fontSize: 11, color: "#8b949e",
+            }}>
+              <span>{promptModal.key === "advisor"
+                ? "Advisor prompt is server-side. Edit serve/system_prompts.json and restart server."
+                : "Edits apply to this session only. Use \"Reset to Default\" to restore."
+              }</span>
+              <span style={{ marginLeft: "auto" }}>
+                {editedPrompt.length} chars · ~{Math.round(editedPrompt.length / 4)} tokens
+              </span>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

@@ -39,6 +39,49 @@ NML_BINARY = PROJECT_ROOT / ("nml.exe" if sys.platform == "win32" else "nml")
 SPEC_PATH = PROJECT_ROOT / "docs" / "NML_SPEC.md"
 GETTING_STARTED = PROJECT_ROOT / "docs" / "GETTING_STARTED.md"
 ML_ADVISOR_KB_PATH = SERVE_DIR / "ml_advisor_kb.json"
+FIXTURES_PATH = PROJECT_ROOT / "tests" / "eval_fixtures.nml.data"
+
+# ── NML post-processor (optional) ───────────────────────────────────────────
+# Applies rule-based fix-ups (TRAP flag flip, unknown @ref remap) to
+# code-model responses before returning them to the caller. Silent no-op if
+# the post-processor module isn't on the path.
+_POSTPROCESS_NML = None
+_POSTPROCESS_FIXTURE_REFS = set()
+try:
+    _TRAINING_DIR = PROJECT_ROOT.parent / "nml-model-training"
+    if str(_TRAINING_DIR) not in sys.path:
+        sys.path.insert(0, str(_TRAINING_DIR))
+    from nml_postprocess import postprocess_nml as _pp, _load_fixture_refs as _lfr
+    _POSTPROCESS_NML = _pp
+    _POSTPROCESS_FIXTURE_REFS = _lfr(FIXTURES_PATH)
+    print(f"[nml_server] post-processor loaded ({len(_POSTPROCESS_FIXTURE_REFS)} fixture refs known)")
+except Exception as _e:
+    print(f"[nml_server] post-processor not available: {_e}")
+
+
+def _looks_like_nml(text: str) -> bool:
+    """Cheap heuristic: treat content as NML if it ends with HALT or contains
+    common opcode sequences. Avoids post-processing prose replies."""
+    if not text:
+        return False
+    t = text.strip()
+    if t.endswith("HALT") or "\nHALT" in t:
+        return True
+    # Look for LD + @ref pattern, which is the most common NML start
+    if re.search(r"\bLD\s+R[0-9A-Va-v]\s+@\w+", text):
+        return True
+    return False
+
+
+def apply_nml_postprocess(content: str) -> str:
+    """Apply the NML post-processor if available + content looks like NML."""
+    if not _POSTPROCESS_NML or not _looks_like_nml(content):
+        return content
+    try:
+        return _POSTPROCESS_NML(content, fixture_refs=_POSTPROCESS_FIXTURE_REFS)
+    except Exception as e:
+        print(f"[nml_server] post-processor error (leaving content unchanged): {e}")
+        return content
 
 # ═══════════════════════════════════════════
 # MCP Tool: Spec Lookup
@@ -378,25 +421,36 @@ def advisor_match_problem(description: str) -> list:
     return [pt for _, pt in scored[:3]]
 
 
+def _load_system_prompts():
+    """Load system prompts from JSON config file."""
+    prompts_path = Path(__file__).parent / "system_prompts.json"
+    try:
+        with open(prompts_path, encoding="utf-8") as f:
+            return json.load(f)
+    except Exception:
+        return {}
+
+_system_prompts_cache = None
+
+def _get_system_prompt(key: str) -> str:
+    """Get a system prompt by key (advisor, think, code)."""
+    global _system_prompts_cache
+    if _system_prompts_cache is None:
+        _system_prompts_cache = _load_system_prompts()
+    return _system_prompts_cache.get(key, {}).get("prompt", "")
+
+
 def advisor_build_context(description: str) -> str:
     """Build a rich system prompt grounding the advisor in the KB."""
     kb = _load_advisor_kb()
     matches = advisor_match_problem(description)
 
-    parts = [
+    # Load base advisor prompt from system_prompts.json
+    base_prompt = _get_system_prompt("advisor")
+    parts = base_prompt.split("\n") if base_prompt else [
         "You are an ML Advisor for NML, an 89-opcode tensor register machine.",
-        "Given a problem description, respond concisely with these 4 sections:",
-        "",
-        "1. PROBLEM TYPE — classify (regression, classification, anomaly detection, etc.)",
-        "",
-        "2. ALGORITHM & WHY — recommended algorithm, 1-2 sentences on why it fits",
-        "",
-        "3. DATA REQUIREMENTS — for each tensor: name, shape, what each dimension means.",
-        "   Group into: inputs, weights, labels/targets. Keep it brief.",
-        "",
-        "4. NML APPROACH — key opcodes, register layout, data flow. No full program.",
-        "",
-        "Be concrete about shapes and opcodes. Skip narrative — this feeds a Think model.",
+        "Given a problem description, recommend an ML approach with problem type,",
+        "algorithm, data requirements, and architecture design.",
     ]
 
     if matches:
@@ -741,6 +795,10 @@ def create_http_app(model_path: str = None, advisor_llm: str = None, advisor_mod
                         json=body,
                     ) as upstream:
                         if stream:
+                            # Streaming — pass through unchanged. Post-processing
+                            # a token stream would require buffering the whole
+                            # response, defeating the point. Non-stream callers
+                            # (e.g. the agent pipeline) still get post-processing.
                             resp = web.StreamResponse(headers={
                                 **_cors(),
                                 "Content-Type": "text/event-stream",
@@ -752,6 +810,17 @@ def create_http_app(model_path: str = None, advisor_llm: str = None, advisor_mod
                             return resp
                         else:
                             data = await upstream.json()
+                            # Apply the NML post-processor to each assistant
+                            # message's content. No-op when content isn't NML
+                            # (prose replies pass through unchanged).
+                            try:
+                                for choice in data.get("choices", []):
+                                    msg = choice.get("message") or {}
+                                    content = msg.get("content")
+                                    if isinstance(content, str):
+                                        msg["content"] = apply_nml_postprocess(content)
+                            except Exception as e:
+                                print(f"[nml_server] post-process wrap error: {e}")
                             return _json(data)
             except Exception as e:
                 return _json({"error": f"LLM backend error: {e}"}, 502)

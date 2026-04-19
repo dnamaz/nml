@@ -56,12 +56,12 @@ SYM = {
     "ATTN":"⊙","NORM":"‖","EMBD":"⊏",
     "RDUC":"⊥","WHER":"⊻","CLMP":"⊧","CMPR":"⊜",
     "FFT":"∿","FILT":"⋐",
-    "META":"§","FRAG":"◆","ENDF":"◇","LINK":"⊿",
+    "META":"§","FRAG":"◆","ENDF":"◇","LINK":"⊚",
     "PTCH":"⊿","SIGN":"✦","VRFY":"✓",
     "VOTE":"⚖","PROJ":"⟐","DIST":"⟂",
     "GATH":"⊃","SCAT":"⊂",
     "SYS":"⚙","MOD":"%","ITOF":"⊶","FTOI":"⊷","BNOT":"¬",
-    "BKWD":"∇","WUPD":"⟳","LOSS":"△","TRAIN":"⥁","INFER":"⥂",
+    "BKWD":"∇","WUPD":"⟳","LOSS":"△","TRAIN":"⟴","INFER":"⟶",
 }
 
 VERBOSE = {
@@ -178,13 +178,15 @@ def apply_syntax(lines, syntax):
     return lines
 
 def pick_syntax():
+    """Pick syntax for code output: classic or symbolic only.
+    Verbose aliases (LOAD, STORE, MATRIX_MULTIPLY) are excluded from code
+    because they confuse the model — it learns to emit them as primary opcodes
+    instead of the canonical classic/symbolic forms."""
     r = random.random()
-    if r < 0.60:
+    if r < 0.70:
         return "classic"
-    elif r < 0.85:
-        return "symbolic"
     else:
-        return "verbose"
+        return "symbolic"
 
 def syntax_tag(syntax):
     if syntax == "symbolic":
@@ -192,12 +194,6 @@ def syntax_tag(syntax):
             " (use symbolic NML syntax)",
             " (symbolic NML)",
             " in symbolic NML",
-        ])
-    elif syntax == "verbose":
-        return random.choice([
-            " (use verbose NML syntax)",
-            " (verbose NML)",
-            " in verbose/human-readable NML",
         ])
     return ""
 
@@ -511,7 +507,8 @@ def _make_opcode_example(op):
         return [_fmt("LD","R0",f"@{i}"), _fmt("LD","R9","@targets"),
                 _fmt("LD","R1","@w1"), _fmt("LD","R2","@b1"),
                 _fmt("LD","R3","@w2"), _fmt("LD","R4","@b2"),
-                _fmt("ALLC","RU",f"#[6]",f"{epochs},{lr},0,0,0,0"),
+                _fmt("LD","RU","@train_config"),
+                f"; @train_config shape=6 data={epochs},{lr},1,0,0,0.0001",
                 _fmt("TRAIN","RU"),
                 _fmt("INFER","R8","R0"),
                 _fmt("ST","R8",f"@{o}"), "HALT"]
@@ -1634,10 +1631,12 @@ def gen_training(count=5000):
         lr = random.choice([0.001, 0.005, 0.01, 0.05, 0.1, 0.5])
         topo_name, _, _ = random.choice(topologies)
         q = f"Write NML to train a {topo_name} network using TRAIN+INFER for {epochs} epochs at lr {lr}{syntax_tag(syntax)}"
+        opt = random.choice([0, 1])
         lines = [_fmt("LD","R0","@training_inputs"), _fmt("LD","R9","@training_targets"),
                  _fmt("LD","R1","@w1"), _fmt("LD","R2","@b1"),
                  _fmt("LD","R3","@w2"), _fmt("LD","R4","@b2"),
-                 _fmt("ALLC","RU",f"#[6]",f"{epochs},{lr},0,0,0,0"),
+                 _fmt("LD","RU","@train_config"),
+                 f"; @train_config shape=6 data={epochs},{lr},{opt},0,0,0.0001",
                  _fmt("TRAIN","RU"),
                  _fmt("INFER","R8","R0"),
                  _fmt("ST","R8",f"@{o}"),
@@ -1680,10 +1679,12 @@ def gen_training(count=5000):
         epochs = random.choice([500,1000,2000])
         lr = random.choice([0.01, 0.05, 0.1])
         q = f"Write NML to train a network with TRAIN then run inference on new data{syntax_tag(syntax)}"
+        opt = random.choice([0, 1])
         lines = [_fmt("LD","R0","@training_inputs"), _fmt("LD","R9","@training_targets"),
                  _fmt("LD","R1","@w1"), _fmt("LD","R2","@b1"),
                  _fmt("LD","R3","@w2"), _fmt("LD","R4","@b2"),
-                 _fmt("ALLC","RU",f"#[6]",f"{epochs},{lr},0,0,0,0"),
+                 _fmt("LD","RU","@train_config"),
+                 f"; @train_config shape=6 data={epochs},{lr},{opt},0,0,0.0001",
                  _fmt("TRAIN","RU"),
                  _fmt("LD","R0","@new_input"),
                  _fmt("INFER","R8","R0"),

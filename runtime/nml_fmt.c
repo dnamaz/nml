@@ -332,8 +332,7 @@ static int convert_line(const char *line, char *dst, size_t dst_len, NmlSyntax t
     int ntok = 0;
     char *tok = strtok(instr, " \t");
     while (tok && ntok < 64) {
-        strncpy(tokens[ntok], tok, 255);
-        tokens[ntok][255] = '\0';
+        snprintf(tokens[ntok], 256, "%s", tok);
         ntok++;
         tok = strtok(NULL, " \t");
     }

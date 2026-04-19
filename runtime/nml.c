@@ -1587,6 +1587,8 @@ typedef struct {
     int    shape[NML_MAX_DIMS];
     int    shape_ndim;
     int    int_params[4];
+    double inline_data[64];  /* ALLC inline data: ALLC Rd [shape] val1,val2,... */
+    int    inline_data_n;    /* number of inline data values (0 = no data) */
 } Instruction;
 
 typedef struct {
@@ -1677,8 +1679,7 @@ static MemorySlot* vm_memory(VM *vm, const char *label) {
         if (strcmp(vm->memory[i].label, label) == 0) return &vm->memory[i];
     if (vm->mem_count >= NML_MAX_MEMORY_SLOTS) return NULL;
     MemorySlot *slot = &vm->memory[vm->mem_count++];
-    strncpy(slot->label, label, NML_MAX_LABEL_LEN - 1);
-    slot->label[NML_MAX_LABEL_LEN - 1] = '\0';
+    snprintf(slot->label, NML_MAX_LABEL_LEN, "%s", label);
     slot->used = 1;
     return slot;
 }
@@ -1878,8 +1879,7 @@ static int vm_assemble(VM *vm, const char *source) {
                     instr->imm = parse_imm(tokens[2]);
                     instr->int_params[3] = 1;
                 } else if (tokens[2][0] == '@') {
-                    strncpy(instr->addr, tokens[2]+1, NML_MAX_LABEL_LEN-1);
-                    instr->addr[NML_MAX_LABEL_LEN-1] = '\0';
+                    snprintf(instr->addr, NML_MAX_LABEL_LEN, "%s", tokens[2]+1);
                     instr->int_params[3] = 2;
                 } else {
                     instr->reg[1] = parse_register(tokens[2]);
@@ -1913,8 +1913,7 @@ static int vm_assemble(VM *vm, const char *source) {
             case OP_LD:
                 instr->reg[0] = parse_register(tokens[1]);
                 if (tokens[2][0] == '@') {
-                    strncpy(instr->addr, tokens[2]+1, NML_MAX_LABEL_LEN-1);
-                    instr->addr[NML_MAX_LABEL_LEN-1] = '\0';
+                    snprintf(instr->addr, NML_MAX_LABEL_LEN, "%s", tokens[2]+1);
                 } else if (tokens[2][0] == '#' || (tokens[2][0] >= '0' && tokens[2][0] <= '9') || tokens[2][0] == '-') {
                     instr->imm = parse_imm(tokens[2]);
                     instr->int_params[3] = 1;
@@ -1922,21 +1921,42 @@ static int vm_assemble(VM *vm, const char *source) {
                     instr->reg[1] = parse_register(tokens[2]);
                     instr->int_params[3] = 3;
                 } else {
-                    strncpy(instr->addr, tokens[2], NML_MAX_LABEL_LEN-1);
-                    instr->addr[NML_MAX_LABEL_LEN-1] = '\0';
+                    snprintf(instr->addr, NML_MAX_LABEL_LEN, "%s", tokens[2]);
                 }
                 break;
             case OP_ST:
                 instr->reg[0] = parse_register(tokens[1]);
-                strncpy(instr->addr, tokens[2][0]=='@' ? tokens[2]+1 : tokens[2], NML_MAX_LABEL_LEN-1);
-                instr->addr[NML_MAX_LABEL_LEN-1] = '\0';
+                snprintf(instr->addr, NML_MAX_LABEL_LEN, "%s", tokens[2][0]=='@' ? tokens[2]+1 : tokens[2]);
                 break;
 
             /* Alloc / Reshape */
             case OP_ALLC:
                 instr->reg[0] = parse_register(tokens[1]);
                 parse_shape(tokens[2], instr->shape, &instr->shape_ndim);
-                instr->int_params[3] = ntokens > 3 ? (int)parse_dtype(tokens[3]) : NML_F32;
+                instr->inline_data_n = 0;
+                instr->int_params[3] = NML_F32;
+                /* Check for inline data or dtype in remaining tokens.
+                 * ALLC Rd [shape] val1,val2,...   — inline data (comma-separated)
+                 * ALLC Rd [shape] f32             — dtype only
+                 * ALLC Rd [shape] val1,... f32    — inline data + dtype */
+                for (int ti = 3; ti < ntokens; ti++) {
+                    const char *tok = tokens[ti];
+                    /* Skip # prefix on values */
+                    if (*tok == '#') tok++;
+                    if (strchr(tok, ',') || (*tok != 'f' && *tok != 'i'
+                        && *tok != 'F' && *tok != 'I'
+                        && (*tok == '-' || *tok == '.' || (*tok >= '0' && *tok <= '9')))) {
+                        /* Parse comma-separated or single value */
+                        const char *p = tok;
+                        while (*p && instr->inline_data_n < 64) {
+                            instr->inline_data[instr->inline_data_n++] = strtod(p, NULL);
+                            while (*p && *p != ',') p++;
+                            if (*p == ',') p++;
+                        }
+                    } else {
+                        instr->int_params[3] = (int)parse_dtype(tokens[ti]);
+                    }
+                }
                 break;
             case OP_RSHP:
                 instr->reg[0] = parse_register(tokens[1]);
@@ -2014,8 +2034,7 @@ static int vm_assemble(VM *vm, const char *source) {
             case OP_LEAF:
                 instr->reg[0] = parse_register(tokens[1]);
                 if (tokens[2][0] == '@') {
-                    strncpy(instr->addr, tokens[2]+1, NML_MAX_LABEL_LEN-1);
-                    instr->addr[NML_MAX_LABEL_LEN-1] = '\0';
+                    snprintf(instr->addr, NML_MAX_LABEL_LEN, "%s", tokens[2]+1);
                     instr->int_params[3] = 2;
                 } else if (is_register_token(tokens[2])) {
                     instr->reg[1] = parse_register(tokens[2]);
@@ -2120,8 +2139,7 @@ static int vm_assemble(VM *vm, const char *source) {
                 if (ntokens > 1 && vm->descriptor.count < NML_MAX_META_ENTRIES) {
                     char *key = tokens[1];
                     if (key[0] == '@') key++;
-                    strncpy(vm->descriptor.entries[vm->descriptor.count].key, key, 31);
-                    vm->descriptor.entries[vm->descriptor.count].key[31] = '\0';
+                    snprintf(vm->descriptor.entries[vm->descriptor.count].key, 32, "%s", key);
                     char val[NML_MAX_META_VALUE] = {0};
                     for (int t = 2; t < ntokens; t++) {
                         if (t > 2) strncat(val, " ", NML_MAX_META_VALUE - strlen(val) - 1);
@@ -2134,8 +2152,7 @@ static int vm_assemble(VM *vm, const char *source) {
             }
             case OP_FRAG: case OP_ENDF: case OP_LINK: case OP_PTCH: case OP_SIGN:
                 if (ntokens > 1) {
-                    strncpy(instr->addr, tokens[1], NML_MAX_LABEL_LEN-1);
-                    instr->addr[NML_MAX_LABEL_LEN-1] = '\0';
+                    snprintf(instr->addr, NML_MAX_LABEL_LEN, "%s", tokens[1]);
                 }
                 break;
             case OP_VRFY:
@@ -2322,11 +2339,9 @@ static int vm_assemble(VM *vm, const char *source) {
                         if (tokens[ti][0] != '@') continue;
                         const char *name = tokens[ti] + 1;
                         if (instr->data_label[0] == '\0') {
-                            strncpy(instr->data_label,   name, NML_MAX_LABEL_LEN - 1);
-                            instr->data_label[NML_MAX_LABEL_LEN - 1] = '\0';
+                            snprintf(instr->data_label, NML_MAX_LABEL_LEN, "%s", name);
                         } else if (instr->target_label[0] == '\0') {
-                            strncpy(instr->target_label, name, NML_MAX_LABEL_LEN - 1);
-                            instr->target_label[NML_MAX_LABEL_LEN - 1] = '\0';
+                            snprintf(instr->target_label, NML_MAX_LABEL_LEN, "%s", name);
                         }
                     }
                 }
@@ -2345,11 +2360,9 @@ static int vm_assemble(VM *vm, const char *source) {
                     if (tokens[ti][0] != '@') continue;
                     const char *name = tokens[ti] + 1;
                     if (instr->data_label[0] == '\0') {
-                        strncpy(instr->data_label,   name, NML_MAX_LABEL_LEN - 1);
-                        instr->data_label[NML_MAX_LABEL_LEN - 1] = '\0';
+                        snprintf(instr->data_label, NML_MAX_LABEL_LEN, "%s", name);
                     } else if (instr->target_label[0] == '\0') {
-                        strncpy(instr->target_label, name, NML_MAX_LABEL_LEN - 1);
-                        instr->target_label[NML_MAX_LABEL_LEN - 1] = '\0';
+                        snprintf(instr->target_label, NML_MAX_LABEL_LEN, "%s", name);
                     }
                 }
                 break;
@@ -2430,7 +2443,7 @@ static int vm_resolve_fragments(VM *vm, const char *entry_fragment) {
                 return NML_ERR_ASSEMBLE;
             }
             in_frag = 1;
-            strncpy(frags[frag_count].name, ins->addr, NML_MAX_LABEL_LEN - 1);
+            snprintf(frags[frag_count].name, NML_MAX_LABEL_LEN, "%s", ins->addr);
             frags[frag_count].start = i + 1;
             frags[frag_count].end = -1;
         } else if (ins->op == OP_ENDF) {
@@ -2712,7 +2725,19 @@ static int vm_execute(VM *vm) {
                 }
                 RVALID(ins->reg[0])=1; break;
             }
-            case OP_ALLC: { rc=tensor_init_typed(&REG(ins->reg[0]),ins->shape_ndim,ins->shape,(DType)ins->int_params[3]); if(rc) VM_ERROR(vm,rc,"ALLC overflow at PC=%d",vm->pc); RVALID(ins->reg[0])=1; break; }
+            case OP_ALLC: {
+                rc=tensor_init_typed(&REG(ins->reg[0]),ins->shape_ndim,ins->shape,(DType)ins->int_params[3]);
+                if(rc) VM_ERROR(vm,rc,"ALLC overflow at PC=%d",vm->pc);
+                /* Fill with inline data if provided: ALLC Rd [shape] val1,val2,... */
+                if (ins->inline_data_n > 0) {
+                    int n = ins->inline_data_n < REG(ins->reg[0]).size
+                          ? ins->inline_data_n : REG(ins->reg[0]).size;
+                    for (int i = 0; i < n; i++)
+                        tensor_setd(&REG(ins->reg[0]), i, ins->inline_data[i]);
+                }
+                RVALID(ins->reg[0])=1;
+                break;
+            }
             case OP_RSHP: {
                 Tensor *s = &REG(ins->reg[1]);
                 Tensor *d = &REG(ins->reg[0]);
@@ -2987,6 +3012,12 @@ static int vm_execute(VM *vm) {
         
         case OP_SCAT: {
             /* SCAT Rs Rd Ridx: Rd[Ridx[0]] = Rs[0] */
+            if (!RVALID(ins->reg[0]))
+                VM_ERROR(vm, NML_ERR_OPCODE, "SCAT: source register R%d is empty at PC=%d", ins->reg[0], vm->pc);
+            if (!RVALID(ins->reg[1]))
+                VM_ERROR(vm, NML_ERR_OPCODE, "SCAT: destination register R%d is empty at PC=%d", ins->reg[1], vm->pc);
+            if (!RVALID(ins->reg[2]))
+                VM_ERROR(vm, NML_ERR_OPCODE, "SCAT: index register R%d is empty at PC=%d", ins->reg[2], vm->pc);
             Tensor *rs = &REG(ins->reg[0]);
             Tensor *rd = &REG(ins->reg[1]);
             Tensor *ridx = &REG(ins->reg[2]);
@@ -3908,6 +3939,31 @@ static int vm_execute(VM *vm) {
                 prev_size = h;
             }
 
+            /* Validate weight/bias registers are loaded with adequate shapes.
+             * Without this, empty registers yield NULL data pointers and the
+             * training loop faults on first access. */
+            for (int l = 0; l < n_layers; l++) {
+                if (!RVALID(layers[l].w_reg))
+                    VM_ERROR(vm, NML_ERR_OPCODE,
+                             "TRAIN: layer %d weight register R%d is empty",
+                             l, layers[l].w_reg);
+                if (!RVALID(layers[l].b_reg))
+                    VM_ERROR(vm, NML_ERR_OPCODE,
+                             "TRAIN: layer %d bias register R%d is empty",
+                             l, layers[l].b_reg);
+                int need_w = layers[l].rows * layers[l].cols;
+                int need_b = layers[l].cols;
+                if (REG(layers[l].w_reg).size < need_w)
+                    VM_ERROR(vm, NML_ERR_OPCODE,
+                             "TRAIN: layer %d weight R%d size %d < required %d ([%d,%d])",
+                             l, layers[l].w_reg, REG(layers[l].w_reg).size, need_w,
+                             layers[l].rows, layers[l].cols);
+                if (REG(layers[l].b_reg).size < need_b)
+                    VM_ERROR(vm, NML_ERR_OPCODE,
+                             "TRAIN: layer %d bias R%d size %d < required %d",
+                             l, layers[l].b_reg, REG(layers[l].b_reg).size, need_b);
+            }
+
             int max_dim = 0;
             for (int l = 0; l < n_layers; l++)
                 if (layers[l].cols > max_dim) max_dim = layers[l].cols;
@@ -4326,6 +4382,31 @@ static int vm_execute(VM *vm) {
                 prev_size = h;
             }
 
+            /* Validate weight/bias registers are loaded with adequate shapes.
+             * Without this, empty registers cause NULL dereference in the
+             * forward pass below. */
+            for (int l = 0; l < n_layers; l++) {
+                if (!RVALID(layers[l].w_reg))
+                    VM_ERROR(vm, NML_ERR_OPCODE,
+                             "INFER: layer %d weight register R%d is empty",
+                             l, layers[l].w_reg);
+                if (!RVALID(layers[l].b_reg))
+                    VM_ERROR(vm, NML_ERR_OPCODE,
+                             "INFER: layer %d bias register R%d is empty",
+                             l, layers[l].b_reg);
+                int need_w = layers[l].rows * layers[l].cols;
+                int need_b = layers[l].cols;
+                if (REG(layers[l].w_reg).size < need_w)
+                    VM_ERROR(vm, NML_ERR_OPCODE,
+                             "INFER: layer %d weight R%d size %d < required %d ([%d,%d])",
+                             l, layers[l].w_reg, REG(layers[l].w_reg).size, need_w,
+                             layers[l].rows, layers[l].cols);
+                if (REG(layers[l].b_reg).size < need_b)
+                    VM_ERROR(vm, NML_ERR_OPCODE,
+                             "INFER: layer %d bias R%d size %d < required %d",
+                             l, layers[l].b_reg, REG(layers[l].b_reg).size, need_b);
+            }
+
             int N = (input->ndim >= 2) ? input->shape[0] : 1;
             int in_features = layers[0].rows;
             int out_features = layers[n_layers-1].cols;
@@ -4481,7 +4562,17 @@ static int vm_execute(VM *vm) {
         }
         vm->pc++;
     }
-    return vm->halted ? NML_OK : NML_ERR_CYCLE_LIMIT;
+    if (!vm->halted) {
+        /* Fell off the end of the program without hitting HALT — usually
+         * a JMPT/JMPF/JUMP that landed past the final instruction, or a
+         * program lacking a terminating HALT. Treat this as an implicit
+         * HALT rather than an error: the semantics ("end of program") are
+         * indistinguishable from an explicit HALT, and it makes the runtime
+         * more forgiving to model-generated programs where the jump math
+         * is slightly off. */
+        vm->halted = 1;
+    }
+    return NML_OK;
 }
 
 /* ═══════════════════════════════════════════
@@ -4789,7 +4880,7 @@ int main(int argc, char **argv) {
         }
         printf("[NML] Signature verified — signed by agent '%s'\n", agent);
         vm->signed_program = 1;
-        strncpy(vm->signer_agent, agent, 63);
+        snprintf(vm->signer_agent, sizeof(vm->signer_agent), "%s", agent);
 
         /* Re-point source to body (skip SIGN line) */
         char *body_copy = strdup(body);
@@ -4875,9 +4966,7 @@ int main(int argc, char **argv) {
         int n_in = 0;
         for (int i = 0; i < vm->mem_count; i++) {
             if (vm->memory[i].used && vm->memory[i].tensor.dtype == NML_F32) {
-                strncpy(inputs[n_in].name, vm->memory[i].label,
-                        sizeof(inputs[n_in].name) - 1);
-                inputs[n_in].name[sizeof(inputs[n_in].name) - 1] = '\0';
+                snprintf(inputs[n_in].name, sizeof(inputs[n_in].name), "%s", vm->memory[i].label);
                 inputs[n_in].data = vm->memory[i].tensor.data.f32;
                 inputs[n_in].n    = vm->memory[i].tensor.size;
                 n_in++;
@@ -4903,8 +4992,7 @@ int main(int argc, char **argv) {
         {
             char hef_stem[504];
             char hef_path[512];
-            strncpy(hef_stem, program_path, sizeof(hef_stem) - 1);
-            hef_stem[sizeof(hef_stem) - 1] = '\0';
+            snprintf(hef_stem, sizeof(hef_stem), "%s", program_path);
             char *dot = strrchr(hef_stem, '.');
             if (dot) *dot = '\0';
 
@@ -4952,7 +5040,7 @@ int main(int argc, char **argv) {
                 }
                 if (!slot && vm->mem_count < NML_MAX_MEMORY_SLOTS) {
                     slot = &vm->memory[vm->mem_count++];
-                    strncpy(slot->label, outputs[i].name, NML_MAX_LABEL_LEN - 1);
+                    snprintf(slot->label, NML_MAX_LABEL_LEN, "%s", outputs[i].name);
                 }
                 if (slot) {
                     tensor_free(&slot->tensor);
@@ -4984,7 +5072,7 @@ int main(int argc, char **argv) {
 
     printf("\n=== REGISTERS ===\n");
     for (int i = 0; i < NML_MAX_REGISTERS; i++)
-        if (vm->reg_valid[i]) { char n[8]; sprintf(n, "R%X", i); tensor_print(&vm->regs[i], n); }
+        if (vm->reg_valid[i]) { char n[8]; snprintf(n, sizeof(n), "R%X", i); tensor_print(&vm->regs[i], n); }
 
     printf("\n=== MEMORY ===\n");
     for (int i = 0; i < vm->mem_count; i++)

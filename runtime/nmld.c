@@ -113,7 +113,7 @@ static int cache_add_from_vm(ProgramCache *c, const char *name, VM *vm) {
     if (c->count >= c->capacity) return -1;
     int pi = c->count++;
     CachedProgram *p = &c->programs[pi];
-    strncpy(p->name, name, 63);
+    snprintf(p->name, sizeof(p->name), "%s", name);
     p->program = (Instruction *)malloc(sizeof(Instruction) * vm->program_len);
     if (!p->program) return -1;
     memcpy(p->program, vm->program, sizeof(Instruction) * vm->program_len);
@@ -159,7 +159,8 @@ static int cache_load_directory(ProgramCache *c, const char *base_dir) {
             if (strstr(ent->d_name, ".nml.data")) continue;
             char file_path[2048], prog_name[64] = {0};
             snprintf(file_path, sizeof(file_path), "%s/%s", type_path, ent->d_name);
-            strncpy(prog_name, ent->d_name, (len - 4 < 63) ? len - 4 : 63);
+            snprintf(prog_name, sizeof(prog_name), "%.*s",
+                     (int)((len - 4 < 63) ? len - 4 : 63), ent->d_name);
             if (cache_load_file(c, file_path, prog_name, temp) >= 0) loaded++; else failed++;
         }
         closedir(sub);
@@ -199,7 +200,7 @@ static int cache_build_file(ProgramCache *c, const char *cache_path) {
     for (int i = 0; i < c->count; i++) {
         CacheIndexEntry entry;
         memset(&entry, 0, sizeof(entry));
-        strncpy(entry.name, c->programs[i].name, 63);
+        snprintf(entry.name, sizeof(entry.name), "%s", c->programs[i].name);
         entry.offset = data_off;
         entry.program_len = c->programs[i].program_len;
         fwrite(&entry, sizeof(CacheIndexEntry), 1, f);
@@ -253,7 +254,7 @@ static int cache_load_from_file(ProgramCache *c, const char *cache_path) {
     cache_init(c);
     for (int i = 0; i < (int)hdr->count && i < c->capacity; i++) {
         CachedProgram *p = &c->programs[c->count];
-        strncpy(p->name, index[i].name, 63);
+        snprintf(p->name, sizeof(p->name), "%s", index[i].name);
         p->program = (Instruction *)(data_base + index[i].offset);
         p->program_len = index[i].program_len;
 
@@ -594,7 +595,7 @@ int main(int argc, char **argv) {
     struct sockaddr_un addr;
     memset(&addr, 0, sizeof(addr));
     addr.sun_family = AF_UNIX;
-    strncpy(addr.sun_path, socket_path, sizeof(addr.sun_path) - 1);
+    snprintf(addr.sun_path, sizeof(addr.sun_path), "%s", socket_path);
     if (bind(server_fd, (struct sockaddr *)&addr, sizeof(addr)) < 0) { perror("[nmld] bind"); return 1; }
     if (listen(server_fd, 64) < 0) { perror("[nmld] listen"); return 1; }
 

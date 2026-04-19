@@ -242,93 +242,118 @@ _OPCODE_TO_CANONICAL.update(_ALIAS_TO_CANONICAL)
 # Operand count rules per canonical opcode: (min, max)
 # ═══════════════════════════════════════════════════════════════════════════
 
+# Audited 2026-04-12 against nml.c runtime parser (tests/audit_operand_counts.py).
+# The runtime is lenient — it parses what it uses and ignores extras.
+# Min = lowest operand count the runtime assembles without error.
+# Audited 2026-04-14 against runtime/nml.c parser.
+# Min = required operands, Max = highest optional accepted by runtime.
 _OPERAND_COUNTS: dict[str, tuple[int, int]] = {
-    "LD":   (2, 2),
-    "ST":   (2, 2),
+    # ── Memory ────────────────────────────────────────────────────
+    "LD":   (2, 2),   # LD Rd @name
+    "ST":   (2, 2),   # ST Rs @name
     "MOV":  (2, 2),
-    "ALLC": (2, 2),
-    "MMUL": (3, 3),
+    "ALLC": (2, 66),  # ALLC Rd [shape] [val1,val2,...|#v1 #v2 ...] [dtype]
+    "LEAF": (2, 2),
+    # ── Arithmetic ────────────────────────────────────────────────
+    "MMUL": (3, 3),   # Rd Rs1 Rs2 — always 3 registers
     "MADD": (3, 3),
     "MSUB": (3, 3),
     "EMUL": (3, 3),
-    "SDOT": (3, 3),
-    "SCLR": (2, 3),
-    "SDIV": (3, 3),
-    "SADD": (3, 3),
-    "SSUB": (3, 3),
     "EDIV": (3, 3),
-    "LEAF": (2, 2),
-    "TACC": (2, 3),
+    "SDOT": (3, 3),
+    "SCLR": (3, 3),   # Rd Rs #imm
+    "SDIV": (3, 3),
+    "SADD": (3, 3),   # Rd Rs #imm|Rs2
+    "SSUB": (3, 3),
+    # ── Tree / accumulator ────────────────────────────────────────
+    "TACC": (3, 3),
+    # ── Activation ────────────────────────────────────────────────
     "RELU": (2, 2),
     "SIGM": (2, 2),
     "TANH": (2, 2),
     "SOFT": (2, 2),
-    "RSHP": (2, 3),
-    "TRNS": (1, 2),
-    "SPLT": (2, 4),
-    "MERG": (2, 4),
-    "CMPF": (3, 4),
+    "GELU": (2, 2),
+    # ── Data flow ─────────────────────────────────────────────────
+    "RSHP": (3, 3),   # Rd Rs #shape
+    "TRNS": (2, 2),   # Rd Rs
+    "SPLT": (3, 5),   # Rd Rs #dim [#start] [#end]
+    "MERG": (3, 4),   # Rd Rs1 Rs2 [#dim]
+    # ── Compare ───────────────────────────────────────────────────
     "CMP":  (2, 2),
-    "CMPI": (2, 3),
-    "JMPT": (1, 1),
+    "CMPI": (3, 3),   # Rd Rs #imm
+    "CMPF": (4, 4),   # Rd Rs #feat #thresh
+    # ── Control flow ──────────────────────────────────────────────
+    "JMPT": (1, 1),   # #offset
     "JMPF": (1, 1),
     "JUMP": (1, 1),
-    "LOOP": (0, 2),
+    "LOOP": (0, 2),   # [Rs|#n]
     "ENDP": (0, 0),
-    "CALL": (1, 2),
+    "CALL": (1, 1),   # #offset
     "RET":  (0, 0),
+    # ── System ────────────────────────────────────────────────────
     "SYNC": (0, 0),
     "HALT": (0, 0),
     "TRAP": (0, 1),
-    "CONV": (3, 5),
-    "POOL": (2, 4),
-    "UPSC": (2, 3),
-    "PADZ": (2, 3),
-    "ATTN": (3, 4),
-    "NORM": (2, 4),
-    "EMBD": (2, 3),
-    "GELU": (2, 2),
-    "RDUC": (2, 4),
-    "WHER": (3, 4),
-    "CLMP": (3, 4),
-    "CMPR": (3, 4),
-    "FFT":  (2, 3),
-    "FILT": (3, 4),
-    "FRAG": (1, 1),
+    # ── Vision (NML-V) ────────────────────────────────────────────
+    "CONV": (3, 5),   # Rd Rs Rkernel [#stride] [#pad]
+    "POOL": (2, 4),   # Rd Rs [#size] [#stride]
+    "UPSC": (3, 3),   # Rd Rs #factor
+    "PADZ": (2, 3),   # Rd Rs [#amount]  (runtime defaults to 1 when omitted)
+    # ── Transformer (NML-T) ───────────────────────────────────────
+    "ATTN": (3, 4),   # Rd Rq Rk [Rv]
+    "NORM": (2, 4),   # Rd Rs [Rgamma] [Rbeta]  (runtime treats NULL gamma as identity)
+    "EMBD": (3, 3),   # Rd Rtable Rindex
+    # ── Reduction (NML-R) ─────────────────────────────────────────
+    "RDUC": (2, 4),   # Rd Rs [#dim] [#mode]
+    "WHER": (4, 4),   # Rd Rcond Rs1 Rs2
+    "CLMP": (4, 4),   # Rd Rs #min #max
+    "CMPR": (4, 4),   # Rd Rs #op #thresh
+    # ── Signal (NML-S) ────────────────────────────────────────────
+    "FFT":  (3, 3),   # Rd Rs Rtwiddle
+    "FILT": (3, 3),   # Rd Rs Rkernel
+    # ── M2M (NML-M2M) ────────────────────────────────────────────
+    "META": (1, 3),   # @key [value] [@ref]
+    "FRAG": (1, 1),   # label
     "ENDF": (0, 0),
-    "LINK": (1, 1),
-    "VRFY": (2, 2),
+    "LINK": (1, 1),   # @label
+    "PTCH": (1, 2),   # @target [@patch]
+    "SIGN": (1, 2),   # @target [@key]
+    "VRFY": (1, 2),   # @target [@key]
     "VOTE": (2, 4),
     "PROJ": (3, 3),
     "DIST": (3, 4),
     "GATH": (3, 3),
     "SCAT": (3, 3),
-    "SYS":  (2, 2),
+    # ── General (NML-G) ───────────────────────────────────────────
+    "SYS":  (2, 2),   # Rd #code
     "MOD":  (3, 3),
     "ITOF": (2, 2),
     "FTOI": (2, 2),
     "BNOT": (2, 2),
-    "BKWD": (3, 4),
-    "WUPD": (3, 4),
-    "LOSS": (3, 4),
-    "TNET": (2, 9),
-    "RELUBK": (3, 3),
+    # ── Training (NML-TR) ─────────────────────────────────────────
+    "BKWD":   (3, 4),   # Rgrad Ract Rloss [Rmask]
+    "WUPD":   (3, 4),   # Rw Rgrad Rlr [Rmom]
+    "LOSS":   (3, 4),   # Rd Rpred Rlabel [#type]
+    "TNET":   (1, 9),   # variable — legacy, redirects to TRAIN
+    "TNDEEP": (1, 9),   # variable — legacy, redirects to TRAIN
+    "TLOG":   (1, 1),   # #n
+    "TRAIN":  (1, 3),   # Rs [@input] [@labels]
+    "INFER":  (0, 2),   # [Rd] [R_input]
+    "WDECAY": (2, 2),   # Rd #lambda
+    # ── Backward passes ──────────────────────────────────────────
+    "RELUBK": (3, 3),   # Rd Rgrad Rinput
     "SIGMBK": (3, 3),
     "TANHBK": (3, 3),
     "GELUBK": (3, 3),
     "SOFTBK": (3, 3),
-    "MMULBK": (5, 5),
-    "CONVBK": (5, 5),
-    "POOLBK": (3, 5),
-    "NORMBK": (3, 3),
-    "ATTNBK": (4, 5),
-    "TNDEEP": (2, 9),
-    "TLOG":   (0, 1),
-    "TRAIN":  (1, 3),
-    "INFER":  (0, 2),
-    "WDECAY": (2, 2),
-    "BN":   (2, 4),
-    "DROP": (2, 3),
+    "MMULBK": (5, 5),   # Rd_di Rd_dw Rgrad Rin Rw
+    "CONVBK": (5, 5),   # Rd_di Rd_dk Rgrad Rin Rk
+    "POOLBK": (3, 5),   # Rd Rgrad Rfwd [#size] [#stride]
+    "NORMBK": (3, 3),   # Rd Rgrad Rin
+    "ATTNBK": (3, 5),   # Rd_dq Rgrad Rq [Rk] [Rv]
+    # ── Regularization (Phase 3) ──────────────────────────────────
+    "BN":   (2, 4),     # Rd Rs [Rgamma] [Rbeta]
+    "DROP": (2, 3),     # Rd Rs [#rate]
 }
 
 _STRUCTURAL_OPCODES = {"META", "PTCH", "SIGN"}
@@ -339,7 +364,7 @@ _STRUCTURAL_OPCODES = {"META", "PTCH", "SIGN"}
 # ═══════════════════════════════════════════════════════════════════════════
 
 _OPERAND_SCHEMAS: dict[str, str] = {
-    "LD": "Rd @memory|Rs|#imm", "ST": "Rs @memory", "MOV": "Rd Rs|#imm|@memory", "ALLC": "Rd #[N]",
+    "LD": "Rd @memory|Rs|#imm", "ST": "Rs @memory", "MOV": "Rd Rs|#imm|@memory", "ALLC": "Rd #[N]|[N]",
     "MMUL": "Rd Rs1 Rs2", "MADD": "Rd Rs1 Rs2", "MSUB": "Rd Rs1 Rs2",
     "EMUL": "Rd Rs1 Rs2", "EDIV": "Rd Rs1 Rs2",
     "SDOT": "Rd Rs1 Rs2", "SCLR": "Rd Rs #imm", "SDIV": "Rd Rs1 Rs2|#imm",
@@ -422,7 +447,7 @@ def _schema_fix(canonical: str) -> str:
 # ═══════════════════════════════════════════════════════════════════════════
 
 _IMM_RE = re.compile(r"^#-?\d+\.?\d*$")
-_ARR_RE = re.compile(r"^#\[\d+\]$")
+_ARR_RE = re.compile(r"^#?\[\d+(?:,\d+)*\]$")
 _MEM_RE = re.compile(r"^@\w+$")
 
 _VALID_TYPE_ANNOTATIONS = {
@@ -499,7 +524,7 @@ def _validate_operands(canonical: str, opcode_raw: str, operands: list[str], lin
                 f"First operand of {opcode_raw} must be a register, got '{operands[0]}'"))
         if not _is_array_literal(operands[1]):
             errs.append(GrammarError(line_no, "invalid_operand",
-                f"Second operand of {opcode_raw} must be #[N], got '{operands[1]}'"))
+                f"Second operand of {opcode_raw} must be [N] or #[N] shape, got '{operands[1]}'"))
 
     elif canonical in ("RELU", "SIGM", "TANH", "SOFT", "TRNS", "GELU"):
         for i, op in enumerate(operands):

@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """
 TRAIN+INFER training data — drills the modern v0.9 pattern:
-  LD   RV @arch   /  ALLC RV #[n]   ; architecture descriptor
-  LD   RU @config /  ALLC RU #[6]   ; training config
+  LD   RV @arch_descriptor           ; architecture descriptor
+  LD   RU @train_config              ; training config (6-element tensor)
   LD   R0 @input  /  LD R9 @target
   TRAIN RU                           ; config-driven training
   INFER R8 R0                        ; forward-only inference
@@ -122,13 +122,14 @@ def gen_allc_inline():
         arch_desc, n_layers, arch_vals = random.choice(ARCHITECTURES)
         rv_size = len(arch_vals)
 
-        # Use ALLC #[N] (grammar-valid shape) + comment showing values
-        # The runtime will allocate zeros; the values are documentation
+        # Use LD from @-addressed tensors for architecture and config
+        rv_data = ",".join(str(v) for v in arch_vals)
+        ru_data = f"{ep},{lr},{opt},0,0,0.0001"
         code = f"""; {arch_desc}, {opt_name}, {ep} epochs
-; RV = [{_rv_comment(arch_vals)}]
-ALLC  RV #[{rv_size}]
-; RU = [{_ru_comment(ep, lr, opt)}]
-ALLC  RU #[6]
+LD    RV @arch_descriptor
+; @arch_descriptor shape={rv_size} data={rv_data}
+LD    RU @train_config
+; @train_config shape=6 data={ru_data}
 LD    R0 @{inp}
 LD    R9 @{tgt}
 TRAIN RU
@@ -136,9 +137,9 @@ INFER R8 R0
 ST    R8 @{res}
 HALT"""
         prompts = [
-            f"Write NML to {task} using ALLC to set up architecture and config tensors, then TRAIN+INFER.",
-            f"NML with inline tensor allocation: {n_layers}-layer network, {ep} epochs, lr={lr}, {opt_name}.",
-            f"Write NML using ALLC for RV (architecture) and RU (config), then TRAIN RU and INFER R8 R0.",
+            f"Write NML to {task} using LD to load architecture and config tensors, then TRAIN+INFER.",
+            f"NML training: {n_layers}-layer network, {ep} epochs, lr={lr}, {opt_name}.",
+            f"Write NML using LD RV @arch and LD RU @config, then TRAIN RU and INFER R8 R0.",
         ]
         pairs.append(pair(random.choice(prompts), code))
 
@@ -206,22 +207,28 @@ def gen_symbolic():
 
 
 def gen_verbose():
+    """Verbose prompts answered with classic NML syntax (verbose aliases removed from output)."""
     pairs = []
     for _ in range(100):
         ep = random.choice(EPOCHS)
         lr = random.choice(LRS)
         opt = random.choice(OPTIMIZERS)
         arch_desc, n_layers, arch_vals = random.choice(ARCHITECTURES)
+        inp = random.choice(INPUT_NAMES)
+        tgt = random.choice(TARGET_NAMES)
+        res = random.choice(RESULT_NAMES)
+        arch_name = random.choice(ARCH_NAMES)
+        cfg_name = random.choice(CONFIG_NAMES)
 
-        code = f"""; {arch_desc}
-LOAD          RV  @arch
-LOAD          RU  @config
-LOAD          R0  @input
-LOAD          R9  @target
-TRAIN_CONFIG  RU
-FORWARD_PASS  R8  R0
-STORE         R8  @result
-STOP"""
+        code = f"""; {arch_desc}, {OPT_NAMES[opt]}, {ep} epochs, lr={lr}
+LD    RV @{arch_name}
+LD    RU @{cfg_name}
+LD    R0 @{inp}
+LD    R9 @{tgt}
+TRAIN RU
+INFER R8 R0
+ST    R8 @{res}
+HALT"""
         prompt = f"Write verbose NML to train with TRAIN for {ep} epochs, {OPT_NAMES[opt]} optimizer."
         pairs.append(pair(prompt, code))
 

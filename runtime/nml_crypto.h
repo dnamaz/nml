@@ -142,7 +142,7 @@ static void hmac_sha256(const uint8_t *key, size_t klen,
 
 static void hex_encode(const uint8_t *data, size_t len, char *out) {
     for (size_t i = 0; i < len; i++)
-        sprintf(out + i * 2, "%02x", data[i]);
+        snprintf(out + i * 2, 3, "%02x", data[i]);
     out[len * 2] = '\0';
 }
 
@@ -277,7 +277,7 @@ static int nml_verify_program(const char *signed_source,
     /* Extract agent name */
     char *sp = strchr(agent_p, ' ');
     if (sp) *sp = '\0';
-    strncpy(agent_out, agent_p, agent_size - 1);
+    snprintf(agent_out, agent_size, "%s", agent_p);
     if (sp) *sp = ' ';
 
     /* Detect key type and extract key value */
@@ -295,11 +295,11 @@ static int nml_verify_program(const char *signed_source,
     char key_hex[129] = {0};
     sp = strchr(key_val_p, ' ');
     if (sp) { size_t len = (size_t)(sp - key_val_p); if (len > 128) len = 128; memcpy(key_hex, key_val_p, len); key_hex[len] = '\0'; }
-    else strncpy(key_hex, key_val_p, 128);
+    else snprintf(key_hex, sizeof(key_hex), "%s", key_val_p);
 
     /* Extract signature hex */
     char sig_hex[129] = {0};
-    strncpy(sig_hex, sig_p, 128);
+    snprintf(sig_hex, sizeof(sig_hex), "%s", sig_p);
 
     if (is_ed25519) {
         if (nml_verify_ed25519(*body_start, key_hex, sig_hex) != 0) return -3;
@@ -340,9 +340,7 @@ static int nml_apply_patch(const char *base_source, const char *patch_source,
 
     /* Parse and apply patch directives */
     char patch_copy[65536];
-    strncpy(patch_copy, patch_source, sizeof(patch_copy) - 1);
-    patch_copy[sizeof(patch_copy) - 1] = '\0';
-
+    snprintf(patch_copy, sizeof(patch_copy), "%s", patch_source);
     int del_flags[NML_PATCH_MAX_LINES];
     memset(del_flags, 0, sizeof(del_flags));
 
@@ -382,7 +380,7 @@ static int nml_apply_patch(const char *base_source, const char *patch_source,
                 if (sscanf(arg + 4, " %d %[^\n]", &ln, new_line) >= 2) {
                     if (ins_count < 256) {
                         inserts[ins_count].after = ln;
-                        strncpy(inserts[ins_count].text, new_line, 255);
+                        snprintf(inserts[ins_count].text, sizeof(inserts[ins_count].text), "%s", new_line);
                         ins_count++;
                     }
                 }

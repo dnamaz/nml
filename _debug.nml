@@ -1,0 +1,3 @@
+LD RV @architecture
+SYS RV #0
+HALT

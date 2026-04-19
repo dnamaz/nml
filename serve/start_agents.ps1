@@ -5,7 +5,7 @@
 #
 # Models:
 #   Think: nml-think-v2 Q8_0 (architecture planning)
-#   Code:  nml-1.5b-instruct-v0.11.0 F16 (NML assembly generation)
+#   Code:  nml-1.5b-phase6-v2 F16 (NML assembly generation — 95.7%/97.8%/92.4%)
 #
 # Usage:
 #   .\start_agents.ps1                    # defaults (SYCL on Intel Arc Pro B50)
@@ -20,7 +20,7 @@ param(
     [int]$ServerPort = 8082,
     [switch]$UseOllama,
     [string]$AdvisorLLM = "https://api.anthropic.com",
-    [string]$AdvisorModel = "claude-opus-4-6"
+    [string]$AdvisorModel = "claude-sonnet-4-6"
 )
 
 # Intel oneAPI — initialize SYCL runtime for Arc Pro B50
@@ -55,10 +55,16 @@ $Root = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
 $LlamaDir = Split-Path -Parent $LlamaPath
 
 # ── Model paths ──────────────────────────────────────────────────────────
-$ThinkModel = Join-Path $Root "nml-model-training\models\nml-think-v2-merged\nml-think-v2-Q8_0.gguf"
-$CodeModel  = Join-Path $Root "nml-model-training\output\nml-1.5b-v0.14.0\model-f16.gguf"
+$ThinkModel = Join-Path $Root "nml-model-training\output\nml-think-qwen3-4b\model-q8_0-v2.gguf"
+$CodeModel  = Join-Path $Root "nml-model-training\output\nml-1.5b-phase6-v2\model-f16.gguf"
 
-# Fallback: check original v0.10.0 location
+# Fallbacks: prior production models
+if (-not (Test-Path $CodeModel)) {
+    $CodeModel = Join-Path $Root "nml-model-training\output\nml-1.5b-phase6-dpo\model-f16.gguf"
+}
+if (-not (Test-Path $CodeModel)) {
+    $CodeModel = Join-Path $Root "nml-model-training\output\nml-1.5b-phase6\model-f16.gguf"
+}
 if (-not (Test-Path $CodeModel)) {
     $CodeModel = Join-Path $Root "nml\domain\output\model\nml-1.5b-instruct-v0.10.0-f16.gguf"
 }
@@ -105,15 +111,16 @@ if ($UseOllama) {
     $ThinkPort = 11434
     Write-Host "  Ollama think model ready on port $ThinkPort" -ForegroundColor DarkGray
 } elseif (Test-Path $ThinkModel) {
-    Write-Host "Starting Think Model (4B Q6) on port $ThinkPort..." -ForegroundColor Blue
-    $thinkJob = Start-Process -FilePath $LlamaPath -WorkingDirectory $LlamaDir -ArgumentList @(
+    # Think model on CUDA (5070 Ti) — supports all quant formats
+    $ThinkLlama = "G:\LLMs\llama-cuda\llama-server.exe"
+    Write-Host "Starting Think Model (Qwen3-4B) on port $ThinkPort (CUDA)..." -ForegroundColor Blue
+    $thinkJob = Start-Process -FilePath $ThinkLlama -WorkingDirectory (Split-Path $ThinkLlama) -ArgumentList @(
         "-m", $ThinkModel,
         "--chat-template", "chatml",
-        "-c", "4096",
+        "-c", "8192",
         "--port", $ThinkPort,
         "--host", "127.0.0.1",
-        "-ngl", "99",
-        "-dev", $Device
+        "-ngl", "99"
     ) -PassThru -WindowStyle Minimized
     $jobs += $thinkJob
     Write-Host "  Think model PID: $($thinkJob.Id)" -ForegroundColor DarkGray
