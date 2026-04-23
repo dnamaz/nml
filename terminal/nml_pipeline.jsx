@@ -11,7 +11,10 @@ function _getPort() {
   catch { return "8082"; }
 }
 function _getThinkPort() {
-  try { return new URLSearchParams(window.location.search).get("think") || "8084"; }
+  try {
+    const q = new URLSearchParams(window.location.search);
+    return q.get("think") || q.get("think_port") || "8084";
+  }
   catch { return "8084"; }
 }
 const SERVER_PORT = _getPort();
