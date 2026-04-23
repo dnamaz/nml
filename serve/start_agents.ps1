@@ -5,7 +5,7 @@
 #
 # Models:
 #   Think: nml-think-v2 Q8_0 (architecture planning)
-#   Code:  nml-1.5b-phase6-v2 F16 (NML assembly generation — 95.7%/97.8%/92.4%)
+#   Code:  nml-1.5b-v0.15.0 F16 (NML assembly generation — 96.0% held-out validation)
 #
 # Usage:
 #   .\start_agents.ps1                    # defaults (SYCL on Intel Arc Pro B50)
@@ -56,9 +56,12 @@ $LlamaDir = Split-Path -Parent $LlamaPath
 
 # ── Model paths ──────────────────────────────────────────────────────────
 $ThinkModel = Join-Path $Root "nml-model-training\output\nml-think-qwen3-4b\model-q8_0-v2.gguf"
-$CodeModel  = Join-Path $Root "nml-model-training\output\nml-1.5b-phase6-v2\model-f16.gguf"
+$CodeModel  = Join-Path $Root "nml-model-training\output\nml-1.5b-v0.15.0\model-f16.gguf"
 
 # Fallbacks: prior production models
+if (-not (Test-Path $CodeModel)) {
+    $CodeModel = Join-Path $Root "nml-model-training\output\nml-1.5b-phase6-v2\model-f16.gguf"
+}
 if (-not (Test-Path $CodeModel)) {
     $CodeModel = Join-Path $Root "nml-model-training\output\nml-1.5b-phase6-dpo\model-f16.gguf"
 }

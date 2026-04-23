@@ -180,8 +180,13 @@ INFER  [Rd] [Rs]                  — Forward-only inference (default output=RA,
 TNET / TNDEEP config tensor shape `[L,3]` where each row is `[input_size, hidden_size, activation]`.
 Supports 1–8 layers. R0 = input, R9 = targets at call time.
 TNDEEP / TRAIN require RV (register 31) to contain the architecture descriptor.
-TRAIN R_config: 6-element tensor `[epochs, lr, optimizer, print_every, patience, min_delta]`.
+TRAIN R_config: up to 7-element tensor `[epochs, lr, optimizer, print_every, patience, min_delta, loss_type]`.
 Optimizer codes: 0=SGD, 1=Adam, 2=AdamW. Patience=0 disables early stopping.
+Loss type codes: 0=MSE (default), 2=CE (requires softmax head). Trailing elements may be omitted.
+
+Activation codes used in RV and TNET/TNDEEP config rows:
+`0=ReLU (default), 1=sigmoid, 2=tanh, 3=linear (identity), 4=softmax (last layer only, must pair with loss_type=2)`.
+SOFT is row-wise on 2D+ tensors (matches GPU backends and mainstream framework convention); global on 1D.
 
 BN / DROP are Phase 3 additions (v0.10.0):
 - BN: symbolic `⊞`, verbose `BATCH_NORM`

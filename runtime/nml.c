@@ -695,11 +695,26 @@ static void tensor_softmax(Tensor *out, const Tensor *t) {
         if (nml_backend_cuda_softmax(out->data.f32, rows, cols) == 0) return;
     }
 #endif
-    double max_val = tensor_getd(t, 0);
-    for (int i = 1; i < t->size; i++) { double v = tensor_getd(t, i); if (v > max_val) max_val = v; }
-    double sum = 0.0;
-    for (int i = 0; i < t->size; i++) { double v = exp(tensor_getd(t, i) - max_val); tensor_setd(out, i, v); sum += v; }
-    for (int i = 0; i < t->size; i++) tensor_setd(out, i, tensor_getd(out, i) / sum);
+    /* Row-wise softmax when ndim>=2 (matches GPU backends and mainstream framework convention).
+     * 1D tensors remain global. A [1, N] tensor has a single row, so row-wise = global there. */
+    int rows = (t->ndim >= 2) ? t->shape[0] : 1;
+    int cols = t->size / (rows > 0 ? rows : 1);
+    for (int r = 0; r < rows; r++) {
+        int off = r * cols;
+        double max_val = tensor_getd(t, off);
+        for (int i = 1; i < cols; i++) {
+            double v = tensor_getd(t, off + i);
+            if (v > max_val) max_val = v;
+        }
+        double sum = 0.0;
+        for (int i = 0; i < cols; i++) {
+            double v = exp(tensor_getd(t, off + i) - max_val);
+            tensor_setd(out, off + i, v);
+            sum += v;
+        }
+        for (int i = 0; i < cols; i++)
+            tensor_setd(out, off + i, tensor_getd(out, off + i) / sum);
+    }
 }
 
 static int tensor_transpose(Tensor *out, const Tensor *t) {
@@ -3863,7 +3878,7 @@ static int vm_execute(VM *vm) {
 
         /* ── TRAIN RS [@input_data [@labels]] ────────────────────────────────
          * Config-driven N-layer training.  RS must hold a 1D f32/f64 tensor
-         * with up to 6 elements:
+         * with up to 7 elements:
          *
          *   [0]  epochs        (int)   default 1000
          *   [1]  lr            (float) default 0.001
@@ -3871,6 +3886,10 @@ static int vm_execute(VM *vm) {
          *   [3]  print_every   (int)   0 = use vm->tlog_interval or silent
          *   [4]  patience      (int)   early-stopping window (0 = disabled)
          *   [5]  min_delta     (float) minimum improvement to reset patience counter
+         *   [6]  loss_type     (int)   0=MSE (default), 2=CE (requires softmax head)
+         *
+         * Activation codes in RV: 0=ReLU, 1=sigmoid, 2=tanh, 3=linear, 4=softmax.
+         * Softmax is last-layer only and must be paired with loss_type=2.
          *
          * Architecture: RV  (same as TNDEEP)
          * Weights:      R1–R6 pairs  (same as TNDEEP)
@@ -3899,6 +3918,11 @@ static int vm_execute(VM *vm) {
             int   print_ev  = (cfg->size > 3) ? (int)tensor_getd(cfg, 3)   : 0;
             int   patience  = (cfg->size > 4) ? (int)tensor_getd(cfg, 4)   : 0;
             float min_delta = (cfg->size > 5) ? (float)tensor_getd(cfg, 5) : 1e-6f;
+            int   loss_type = (cfg->size > 6) ? (int)tensor_getd(cfg, 6)   : 0;
+
+            if (loss_type != 0 && loss_type != 2)
+                VM_ERROR(vm, NML_ERR_OPCODE,
+                         "TRAIN: loss_type %d not supported (0=MSE, 2=CE)", loss_type);
 
             /* print_every: instruction field takes priority over TLOG flag */
             if (print_ev == 0 && vm->tlog_interval > 0)
@@ -3938,6 +3962,24 @@ static int vm_execute(VM *vm) {
                 layers[l] = (TLayer){prev_size, h, act, 1+l*2, 2+l*2};
                 prev_size = h;
             }
+
+            /* Activation code and loss compatibility.
+             * Codes: 0=ReLU, 1=sigmoid, 2=tanh, 3=linear, 4=softmax (last layer only). */
+            for (int l = 0; l < n_layers; l++) {
+                if (layers[l].act < 0 || layers[l].act > 4)
+                    VM_ERROR(vm, NML_ERR_OPCODE,
+                             "TRAIN: layer %d activation code %d invalid (0=ReLU, 1=sigmoid, 2=tanh, 3=linear, 4=softmax)",
+                             l, layers[l].act);
+                if (layers[l].act == 4 && l != n_layers - 1)
+                    VM_ERROR(vm, NML_ERR_OPCODE,
+                             "TRAIN: softmax (act=4) only allowed on last layer; found on layer %d", l);
+            }
+            if (loss_type == 2 && layers[n_layers-1].act != 4)
+                VM_ERROR(vm, NML_ERR_OPCODE,
+                         "TRAIN: loss_type=2 (CE) requires last layer activation=4 (softmax)");
+            if (layers[n_layers-1].act == 4 && loss_type != 2)
+                VM_ERROR(vm, NML_ERR_OPCODE,
+                         "TRAIN: softmax last layer requires loss_type=2 (CE); MSE+softmax is not supported");
 
             /* Validate weight/bias registers are loaded with adequate shapes.
              * Without this, empty registers yield NULL data pointers and the
@@ -4090,28 +4132,63 @@ static int vm_execute(VM *vm) {
                                     switch (layers[l].act) {
                                         case 1: a_row[j] = 1.0f/(1.0f+expf(-z)); break;
                                         case 2: a_row[j] = tanhf(z); break;
+                                        case 3: a_row[j] = z; break;
+                                        case 4: /* softmax: deferred row-pass below */ break;
                                         default: a_row[j] = z > 0.0f ? z : 0.0f; break;
                                     }
                                 }
+                                if (layers[l].act == 4) {
+                                    float zmax = z_row[0];
+                                    for (int j = 1; j < out_sz; j++)
+                                        if (z_row[j] > zmax) zmax = z_row[j];
+                                    float sumexp = 0.0f;
+                                    for (int j = 0; j < out_sz; j++) {
+                                        a_row[j] = expf(z_row[j] - zmax);
+                                        sumexp += a_row[j];
+                                    }
+                                    float inv = 1.0f / sumexp;
+                                    for (int j = 0; j < out_sz; j++) a_row[j] *= inv;
+                                }
                             }
                         }
-                        /* Loss + output delta */
+                        /* Loss + output delta.
+                         * loss_type=2 (CE): fused softmax+CE gradient is (a - y)/Bn,
+                         *   stored directly as pre-activation gradient.
+                         * loss_type=0 (MSE): 2*(a-y)*da/Bn, activation-derivative applied. */
                         int out_final = layers[n_layers-1].cols;
                         for (int s = 0; s < Bn; s++) {
                             int idx = perm[s0+s];
                             float *a_row = A[n_layers] + (size_t)s * max_dim;
                             float *d_row = delta[n_layers-1] + (size_t)s * max_dim;
                             const float *y_row = target->data.f32 + (size_t)idx * out_final;
-                            for (int j = 0; j < out_final; j++) {
-                                float a = a_row[j], y = y_row[j], diff = a - y;
-                                loss += diff * diff;
-                                float z = Z[n_layers-1][(size_t)s*max_dim+j], da;
-                                switch (layers[n_layers-1].act) {
-                                    case 1: da = a*(1.0f-a); break;
-                                    case 2: da = 1.0f-a*a;  break;
-                                    default: da = z > 0.0f ? 1.0f : 0.0f; break;
+                            if (loss_type == 2) {
+                                /* Numerically stable CE from z: -sum(y * (z - lse)). */
+                                float *z_row = Z[n_layers-1] + (size_t)s * max_dim;
+                                float zmax = z_row[0];
+                                for (int j = 1; j < out_final; j++)
+                                    if (z_row[j] > zmax) zmax = z_row[j];
+                                float sumexp = 0.0f;
+                                for (int j = 0; j < out_final; j++)
+                                    sumexp += expf(z_row[j] - zmax);
+                                float lse = logf(sumexp) + zmax;
+                                for (int j = 0; j < out_final; j++) {
+                                    float y = y_row[j];
+                                    if (y > 0.0f) loss -= y * (z_row[j] - lse);
+                                    d_row[j] = (a_row[j] - y) / Bn;
                                 }
-                                d_row[j] = 2.0f * diff * da / Bn;
+                            } else {
+                                for (int j = 0; j < out_final; j++) {
+                                    float a = a_row[j], y = y_row[j], diff = a - y;
+                                    loss += diff * diff;
+                                    float z = Z[n_layers-1][(size_t)s*max_dim+j], da;
+                                    switch (layers[n_layers-1].act) {
+                                        case 1: da = a*(1.0f-a); break;
+                                        case 2: da = 1.0f-a*a;  break;
+                                        case 3: da = 1.0f; break;
+                                        default: da = z > 0.0f ? 1.0f : 0.0f; break;
+                                    }
+                                    d_row[j] = 2.0f * diff * da / Bn;
+                                }
                             }
                         }
                         /* Backward */
@@ -4165,6 +4242,7 @@ static int vm_execute(VM *vm) {
                                         switch (layers[l-1].act) {
                                             case 1: da = a*(1.0f-a); break;
                                             case 2: da = 1.0f-a*a;  break;
+                                            case 3: da = 1.0f; break;
                                             default: da = z > 0.0f ? 1.0f : 0.0f; break;
                                         }
                                         dp_row[p] *= da;
@@ -4190,7 +4268,10 @@ static int vm_execute(VM *vm) {
                             }
                         }
                     } /* end batch */
-                    loss /= (float)(N * layers[n_layers-1].cols);
+                    if (loss_type == 2)
+                        loss /= (float)N;
+                    else
+                        loss /= (float)(N * layers[n_layers-1].cols);
 
                     /* Logging */
                     if (print_ev > 0 && (epoch+1) % print_ev == 0)
@@ -4253,18 +4334,44 @@ static int vm_execute(VM *vm) {
                                     switch (layers[l].act) {
                                         case 1: cur_act[j] = 1.0/(1.0+exp(-sum)); break;
                                         case 2: cur_act[j] = tanh(sum); break;
+                                        case 3: cur_act[j] = sum; break;
+                                        case 4: cur_act[j] = sum; break; /* softmax: row-pass below */
                                         default: cur_act[j] = sum > 0 ? sum : 0; break;
                                     }
+                                }
+                                if (layers[l].act == 4) {
+                                    double zmax = cur_act[0];
+                                    for (int j = 1; j < out_sz; j++)
+                                        if (cur_act[j] > zmax) zmax = cur_act[j];
+                                    double sumexp = 0.0;
+                                    for (int j = 0; j < out_sz; j++) {
+                                        cur_act[j] = exp(cur_act[j] - zmax);
+                                        sumexp += cur_act[j];
+                                    }
+                                    for (int j = 0; j < out_sz; j++) cur_act[j] /= sumexp;
                                 }
                             }
                             int out_sz = layers[n_layers-1].cols;
                             double *final_act = layer_acts[n_layers];
                             double d_buf[4096], d_buf2[4096];
                             double *d_cur = d_buf, *d_prev = d_buf2;
-                            for (int j = 0; j < out_sz; j++) {
-                                double diff = final_act[j] - tensor_getd(target, sample*out_sz+j);
-                                eloss += (float)(diff * diff);
-                                d_cur[j] = 2.0 * diff / Bn;
+                            if (loss_type == 2) {
+                                /* CE+softmax fused: store pre-activation gradient directly. */
+                                for (int j = 0; j < out_sz; j++) {
+                                    double a = final_act[j];
+                                    double y = tensor_getd(target, sample*out_sz+j);
+                                    if (y > 0.0) {
+                                        double la = a > 1e-30 ? a : 1e-30;
+                                        eloss += (float)(-y * log(la));
+                                    }
+                                    d_cur[j] = (a - y) / Bn;
+                                }
+                            } else {
+                                for (int j = 0; j < out_sz; j++) {
+                                    double diff = final_act[j] - tensor_getd(target, sample*out_sz+j);
+                                    eloss += (float)(diff * diff);
+                                    d_cur[j] = 2.0 * diff / Bn;
+                                }
                             }
                             size_t adam_off = total_params;
                             for (int l = n_layers-1; l >= 0; l--) {
@@ -4278,6 +4385,8 @@ static int vm_execute(VM *vm) {
                                     switch (layers[l].act) {
                                         case 1: da = a*(1.0-a); break;
                                         case 2: da = 1.0-a*a;  break;
+                                        case 3: da = 1.0; break;
+                                        case 4: da = 1.0; break; /* softmax: d_cur already pre-act gradient (CE) */
                                         default: da = a > 0 ? 1.0 : 0.0; break;
                                     }
                                     d_pre[j] = d_cur[j] * da;
@@ -4445,8 +4554,21 @@ static int vm_execute(VM *vm) {
                         switch (layers[l].act) {
                             case 1: cur_act[j] = 1.0 / (1.0 + exp(-sum)); break;
                             case 2: cur_act[j] = tanh(sum); break;
+                            case 3: cur_act[j] = sum; break;
+                            case 4: cur_act[j] = sum; break; /* softmax: row-pass below */
                             default: cur_act[j] = sum > 0.0 ? sum : 0.0; break;
                         }
+                    }
+                    if (layers[l].act == 4) {
+                        double zmax = cur_act[0];
+                        for (int j = 1; j < out_sz; j++)
+                            if (cur_act[j] > zmax) zmax = cur_act[j];
+                        double sumexp = 0.0;
+                        for (int j = 0; j < out_sz; j++) {
+                            cur_act[j] = exp(cur_act[j] - zmax);
+                            sumexp += cur_act[j];
+                        }
+                        for (int j = 0; j < out_sz; j++) cur_act[j] /= sumexp;
                     }
                 }
 
@@ -4805,6 +4927,9 @@ int main(int argc, char **argv) {
         printf("v0.10 additions: BN (batch norm) DROP (inverted dropout); N-layer TNET (1-8 layers)\n");
         printf("  + ONNX import (nml_from_onnx.py, 28 op types); Python binding (ctypes + subprocess)\n");
         printf("  + C library API (nml_api.h): nml_vm_create/load/set_input/run/get_output/destroy\n");
+        printf("v0.10.1 additions: TRAIN/INFER activation codes 3=linear, 4=softmax (last layer only)\n");
+        printf("  + TRAIN config tensor 7th element loss_type (0=MSE default, 2=CE; CE requires softmax head)\n");
+        printf("  + SOFT CPU fallback now row-wise on 2D (matches GPU backends and framework convention)\n");
         return 1;
     }
 

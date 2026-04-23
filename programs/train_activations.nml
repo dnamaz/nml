@@ -1,0 +1,42 @@
+; ═══════════════════════════════════════════
+; TRAIN: linear head and softmax+CE demo
+; ═══════════════════════════════════════════
+; Exercises the activation/loss additions to the config-driven trainer:
+;   (a) Regression with a linear output head  (act code 3, loss_type=0 MSE)
+;       — learns y = 2x + 1 cleanly without ReLU clipping.
+;   (b) 3-class classification with softmax + CE  (act code 4, loss_type=2)
+;       — true softmax, replaces the one-vs-rest sigmoid workaround.
+;
+; Architecture is passed via RV; hyperparameters via RS (R1E / RU).
+; Weights/biases sit in R1-R4; input in R0, targets in R9.
+; ═══════════════════════════════════════════
+
+; ── (a) Linear head regression: 1 -> 4 ReLU -> 1 linear ──────────
+LD    RV @arch_reg
+LD    RU @cfg_reg
+LD    R1 @w1_reg
+LD    R2 @b1_reg
+LD    R3 @w2_reg
+LD    R4 @b2_reg
+LD    R0 @x_reg
+LD    R9 @y_reg
+TRAIN RU
+ST    R8 @loss_reg
+INFER RA
+ST    RA @pred_reg
+
+; ── (b) Softmax + CE classification: 2 -> 4 ReLU -> 3 softmax ────
+LD    RV @arch_cls
+LD    RU @cfg_cls
+LD    R1 @w1_cls
+LD    R2 @b1_cls
+LD    R3 @w2_cls
+LD    R4 @b2_cls
+LD    R0 @x_cls
+LD    R9 @y_cls
+TRAIN RU
+ST    R8 @loss_cls
+INFER RA
+ST    RA @pred_cls
+
+HALT
