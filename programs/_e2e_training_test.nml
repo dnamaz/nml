@@ -1,0 +1,122 @@
+; ═══════════════════════════════════════════════════════════════════════
+; End-to-end NML training using the modern opcode stack:
+;   RANDN init → RMSNORM forward → GELU → MMUL → MSE
+;   backward through GELU_BK → RMSNORM_BK → MMUL_BK
+;   GCLIP on grads → SGD update → ARGMAX inference
+;
+; Task: learn the cyclic permutation [1,2,3,0] on 4-class one-hot inputs.
+;   x = identity matrix [4,4]
+;   y = roll(x, 1)       — each input maps to the "next" class
+;   argmax(y) = [1, 2, 3, 0]
+;
+; Architecture: 4 → 8 → 4, RMSNorm + GELU in the middle, MSE loss.
+; Optimizer: SGD with GCLIP (lr=0.1, max_norm=1.0). 2000 epochs.
+;
+; Why not :adamw_step? It would need 5 copies (one per param's slot
+; pair). For this script clarity beats AdamW; AdamW is validated by
+; _adamw_test.nml separately.
+; ═══════════════════════════════════════════════════════════════════════
+
+; ── Init weights with RANDN ──
+ALLC R1 #[4,8]
+RANDN R1 #0.0 #0.3
+LEAF  R2 #0.0                  ; b1 scalar
+
+ALLC R3 #[8]
+SADD  R3 R3 #1.0               ; γ = ones [8]
+
+ALLC R4 #[8,4]
+RANDN R4 #0.0 #0.3
+LEAF  R5 #0.0                  ; b2 scalar
+
+; ── Data: identity inputs, cyclic-shift targets ──
+ALLC R0 #[4,4] 1,0,0,0,0,1,0,0,0,0,1,0,0,0,0,1
+ALLC R6 #[4,4] 0,1,0,0,0,0,1,0,0,0,0,1,1,0,0,0
+
+; ── Move to persistent registers ──
+MOV RK R0                      ; x   [4,4]
+MOV RL R6                      ; y   [4,4]
+MOV RM R1                      ; W1  [4,8]
+MOV RN R2                      ; b1
+MOV RO R3                      ; γ   [8]
+MOV RP R4                      ; W2  [8,4]
+MOV RQ R5                      ; b2
+
+; Save initial loss for comparison
+MMUL R7 RK RM
+SADD R7 R7 RN
+RMSNORM R8 R7 RO
+GELU R9 R8
+MMUL RA R9 RP
+SADD RA RA RQ
+MSUB RB RA RL
+EMUL RB RB RB
+RDUC RC RB #0
+ST   RC @loss_initial
+
+; ── Training loop ──
+LOOP #2000
+  ; Forward: x → linear → RMSNorm → GELU → linear
+  MMUL    R7 RK RM             ; h_pre = x @ W1     [4,8]
+  SADD    R7 R7 RN
+  RMSNORM R8 R7 RO             ; h_norm = RMSNorm(h_pre, γ)
+  GELU    R9 R8                ; h = GELU(h_norm)
+  MMUL    RA R9 RP             ; pre = h @ W2       [4,4]
+  SADD    RA RA RQ
+
+  ; MSE loss gradient: dpred = (pred - y) * 2/N, N=4
+  MSUB    RB RA RL             ; residual           [4,4]
+  SCLR    RB RB #0.5           ; dpred = 2/N * residual
+
+  ; Layer 2 backward
+  TRNS    RC R9                ; h^T                [8,4]
+  MMUL    RD RC RB              ; dW2 = h^T @ dpred  [8,4]
+  RDUC    RE RB #0              ; db2 = sum(dpred)   scalar
+  TRNS    RG RP                 ; W2^T               [4,8]
+  MMUL    RH RB RG              ; dh = dpred @ W2^T  [4,8]
+
+  ; GELU backward: dh_norm = dh * gelu'(h_norm)
+  GELU_BK RI RH R8
+
+  ; RMSNorm backward: dh_pre = dRMSNorm(dh_norm, h_pre)
+  RMSNORM_BK RH RI R7          ; dh_pre              [4,8]
+
+  ; Layer 1 backward
+  TRNS    RG RK                ; x^T                 [4,4]
+  MMUL    RB RG RH              ; dW1 = x^T @ dh_pre  [4,8]
+  RDUC    RC RH #0              ; db1 = sum(dh_pre)   scalar
+
+  ; Gradient clipping on the matrix gradients
+  GCLIP   RD #1.0
+  GCLIP   RB #1.0
+
+  ; SGD update
+  WUPD    RM RB #0.1            ; W1
+  WUPD    RN RC #0.1            ; b1
+  WUPD    RP RD #0.1            ; W2
+  WUPD    RQ RE #0.1            ; b2
+ENDP
+
+; ── Final inference ──
+MMUL    R7 RK RM
+SADD    R7 R7 RN
+RMSNORM R8 R7 RO
+GELU    R9 R8
+MMUL    RA R9 RP
+SADD    RA RA RQ
+
+; Final loss
+MSUB    RB RA RL
+EMUL    RB RB RB
+RDUC    RC RB #0
+ST      RC @loss_final
+ST      RA @final_pred
+
+; ARGMAX per row → predicted class index per example
+ARGMAX  RB RA #1
+ST      RB @predicted_classes  ; expect [1, 2, 3, 0]
+
+ARGMAX  RC RL #1
+ST      RC @target_classes     ; ground-truth: [1, 2, 3, 0]
+
+HALT

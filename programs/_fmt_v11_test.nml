@@ -1,0 +1,25 @@
+; v0.11 fmt round-trip test — exercises every new opcode
+; If text -> symbolic -> text gives back the original (modulo whitespace),
+; then fmt's tables and nml.c's tables agree on every v0.11 opcode.
+
+ALLC R0 #[4] 4.0,9.0,16.0,25.0
+RSQRT R1 R0
+RCP R2 R0
+POWS R3 R0 #0.5
+LEAF R4 #2.0
+POWR R5 R0 R4
+ARGMAX R6 R0
+ARGMIN R7 R0
+ALLC R8 #[4]
+RAND R8 #-0.1 #0.1
+ALLC R9 #[4]
+RANDN R9 #0.0 #1.0
+RMSNORM RA R0
+LRELU RB R0
+LRELU_BK RC RB R0
+GCLIP R0 #5.0
+RMSNORM_BK RD RB R0
+ALLC RE #[4]
+SADD RE RE #1.0
+RMSNORM_BK_G RG RH RB R0 RE
+HALT

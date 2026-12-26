@@ -1,10 +1,15 @@
 # ═══════════════════════════════════════════
 # NML — Neural Machine Language
-# Makefile for v0.10.1
+# Makefile for v0.11.0
 # ═══════════════════════════════════════════
 
 CC       = gcc
-CFLAGS   = -Os -Wall -std=c99
+# -fno-thread-jumps avoids a GCC -Os ICE in cfgcleanup.cc:try_forward_edges
+# triggered by the size of vm_execute's switch dispatch (~94 cases).
+# Removing it brings back the ICE; -O2 also avoids it but produces a
+# larger binary. Drop this flag once the affected GCC version is no
+# longer in use.
+CFLAGS   = -Os -fno-thread-jumps -Wall -std=c99
 LDFLAGS  = -lm
 SYCL_CC  = icpx   # Intel oneAPI DPC++; use 'clang++ -fsycl' for AdaptiveCpp/hipSYCL
 
@@ -72,7 +77,7 @@ NML_BIN = $(BINDIR)/nml$(EXEEXT)
 nml: runtime/nml.c runtime/nml_tensor.h
 	@mkdir -p $(BINDIR)
 	$(CC) $(CFLAGS) -o $(BINDIR)/nml$(EXEEXT) runtime/nml.c $(LDFLAGS)
-	@echo "  Built: $(BINDIR)/nml (v0.10.1, 89 opcodes, 32 registers — portable)"
+	@echo "  Built: $(BINDIR)/nml (v0.11.0, 103 opcodes, 32 registers — portable)"
 
 nmld: runtime/nmld.c runtime/nml.c runtime/nml_tensor.h
 	@mkdir -p $(BINDIR)
@@ -98,7 +103,7 @@ endif
 nml-fast: runtime/nml.c runtime/nml_tensor.h
 	@mkdir -p $(BINDIR)
 	$(NML_FAST_CC) -o $(BINDIR)/nml-fast$(EXEEXT) runtime/nml.c $(NML_FAST_LIBS)
-	@echo "  Built: $(BINDIR)/nml-fast (v0.10.1, $(NML_FAST_LABEL))"
+	@echo "  Built: $(BINDIR)/nml-fast (v0.11.0, $(NML_FAST_LABEL))"
 
 # ─── Raspberry Pi targets ───────────────────────────────────────────────────
 #
@@ -247,7 +252,7 @@ ifeq ($(shell uname),Darwin)
 	    -framework Accelerate -framework Foundation \
 	    -o $(BINDIR)/nml-metal$(EXEEXT) $(OBJDIR)/nml_metal_core.o $(OBJDIR)/nml_metal_backend.o -lm \
 	    -Wno-deprecated-declarations
-	@echo "  Built: $(BINDIR)/nml-metal (v0.10.1, Metal GPU + BLAS via Accelerate)"
+	@echo "  Built: $(BINDIR)/nml-metal (v0.11.0, Metal GPU + BLAS via Accelerate)"
 else
 	@echo "  Error: Metal requires macOS. Use nml-fast for CPU acceleration."
 	@exit 1
@@ -324,7 +329,7 @@ nml-fmt: runtime/nml_fmt.c runtime/nml_fmt.h
 nml-crypto: runtime/nml.c runtime/nml_crypto.h runtime/tweetnacl.c runtime/tweetnacl.h
 	@mkdir -p $(BINDIR)
 	$(CC) $(CFLAGS) -DNML_CRYPTO -o $(BINDIR)/nml-crypto$(EXEEXT) runtime/nml.c runtime/tweetnacl.c $(LDFLAGS)
-	@echo "  Built: $(BINDIR)/nml-crypto (v0.10.1, Ed25519 + HMAC-SHA256 signing)"
+	@echo "  Built: $(BINDIR)/nml-crypto (v0.11.0, Ed25519 + HMAC-SHA256 signing)"
 
 EMCC ?= emcc
 
@@ -565,7 +570,7 @@ clean:
 
 help:
 	@echo ""
-	@echo "  NML v0.10.1 — Neural Machine Language"
+	@echo "  NML v0.11.0 — Neural Machine Language"
 	@echo "  ═════════════════════════════════════"
 	@echo ""
 	@echo "  Build:"

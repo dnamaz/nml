@@ -21,8 +21,8 @@ extern "C" {
    ═══════════════════════════════════════════ */
 
 #define NML_VERSION_MAJOR  0
-#define NML_VERSION_MINOR  10
-#define NML_VERSION_PATCH  1
+#define NML_VERSION_MINOR  11
+#define NML_VERSION_PATCH  0
 
 /* ═══════════════════════════════════════════
    RUNTIME LIMITS

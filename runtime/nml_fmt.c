@@ -128,6 +128,31 @@ static const OpcodeRow OPCODE_TABLE[] = {
     { "TRAIN",  "⟴",   "TRAIN_CONFIG"      },
     { "INFER",  "⟶",   "FORWARD_PASS"      },
     { "WDECAY", "ω",   "WEIGHT_DECAY"      },
+    /* ── NML-TR v0.10 (added retroactively — were missing from this table) ── */
+    { "BN",     "⊞",   "BATCH_NORM"        },
+    { "DROP",   "≋",   "DROPOUT"           },
+    /* ── NML-R v0.11: math additions ── */
+    { "RSQRT",  "√",   "RECIP_SQRT"        },
+    { "RCP",    "⅟",   "RECIPROCAL"        },
+    { "POWS",   "⌃",   "POWER_SCALAR"      },
+    { "POWR",   "⌃ʳ",  "POWER_REG"         },
+    /* ── NML-R v0.11: inference helpers ── */
+    { "ARGMAX", "↥",   "ARG_MAX"           },
+    { "ARGMIN", "↧",   "ARG_MIN"           },
+    /* ── NML-R v0.11: random init ── */
+    { "RAND",   "⚂",   "RANDOM_UNIFORM"    },
+    { "RANDN",  "⚄",   "RANDOM_NORMAL"     },
+    /* ── NML-T v0.11: RMSNorm forward ── */
+    { "RMSNORM", "⫼",  "RMS_NORM"          },
+    /* ── NML-TR v0.11: leaky ReLU + grad clipping + RMSNorm backward ── */
+    { "LRELU",  "⌐ₗ",  "LEAKY_RELU"             },
+    { "LRELUBK", "⌐ₗˈ", "LEAKY_RELU_BACKWARD"   },
+    { "LRELU_BK", "⌐ₗˈ", "LEAKY_RELU_BACKWARD"  },  /* underscore alias */
+    { "GCLIP",  "⫾",   "GRAD_CLIP"              },
+    { "RMSNORMBK", "⫼ˈ", "RMS_NORM_BACKWARD"    },
+    { "RMSNORM_BK", "⫼ˈ", "RMS_NORM_BACKWARD"   },  /* underscore alias */
+    { "RMSNORMBKG", "⫼Γˈ", "RMS_NORM_BACKWARD_FULL" },
+    { "RMSNORM_BK_G", "⫼Γˈ", "RMS_NORM_BACKWARD_FULL" }, /* underscore alias */
     { NULL, NULL, NULL }
 };
 

@@ -5,7 +5,8 @@
 #
 # Models:
 #   Think: nml-think-v2 Q8_0 (architecture planning)
-#   Code:  nml-1.5b-v0.15.0 F16 (NML assembly generation — 96.0% held-out validation)
+#   Code:  nml-1.5b-v0.11-phase8-anchored-bk F16 (NML assembly generation)
+#          92-prompt eval: opcode 94.6 / grammar 98.9 / exec 94.6 / semantic 93.5
 #
 # Usage:
 #   .\start_agents.ps1                    # defaults (SYCL on Intel Arc Pro B50)
@@ -56,9 +57,18 @@ $LlamaDir = Split-Path -Parent $LlamaPath
 
 # ── Model paths ──────────────────────────────────────────────────────────
 $ThinkModel = Join-Path $Root "nml-model-training\output\nml-think-qwen3-4b\model-q8_0-v2.gguf"
-$CodeModel  = Join-Path $Root "nml-model-training\output\nml-1.5b-v0.15.0\model-f16.gguf"
 
-# Fallbacks: prior production models
+# Production code model (NEW 2026-04-26): v0.11-phase8-anchored-bk
+# Eval vs phase6-v2: opcode 94.6 (-1.1), grammar 98.9 (+1.1), exec 94.6 (+1.1),
+# semantic 93.5 (+3.3); plus knows all 14 v0.11 opcodes (RSQRT, RMSNORM, etc.)
+$CodeModel  = Join-Path $Root "nml-model-training\output\nml-1.5b-v0.11-phase8-anchored-bk-merged\model-f16.gguf"
+
+# Fallbacks (in priority order — most-recent prior production first)
+if (-not (Test-Path $CodeModel)) {
+    $CodeModel = Join-Path $Root "nml-model-training\output\nml-1.5b-v0.11-phase8-anchored-merged\model-f16.gguf"
+}
+# NOTE: v0.15.0 deliberately excluded from this chain — it is a pre-v0.11
+# lineage scoring 88.0 / 78.3 / 68.5 / 60.9, worse than every entry here.
 if (-not (Test-Path $CodeModel)) {
     $CodeModel = Join-Path $Root "nml-model-training\output\nml-1.5b-phase6-v2\model-f16.gguf"
 }

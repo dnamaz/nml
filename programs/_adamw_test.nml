@@ -1,0 +1,52 @@
+; ═══════════════════════════════════════════════════════════════════════
+; AdamW convergence test on a trivial convex problem.
+; Run with:
+;   ./bin/nml programs/_adamw_test.nml programs/transformer_stdlib.nml
+;
+; Problem: minimize f(p) = ||p||² / 2  (gradient = p)
+; Optimum: p = 0
+; Start:   p = [1.0, 2.0, -3.0, 4.0]
+; After 500 steps with lr=0.001 baked into :adamw_step, p should
+; shrink toward zero (slowly — Adam without bias correction at small
+; lr is conservative).
+; ═══════════════════════════════════════════════════════════════════════
+
+; Initialize Adam state slots: zero tensors matching param shape [4]
+ALLC R0 #[4]
+ST   R0 @adam_m
+ST   R0 @adam_v
+
+; Initialize the parameter
+ALLC R0 #[4] 1.0,2.0,-3.0,4.0
+ST   R0 @p_initial
+
+; ── Train: 2000 AdamW steps with bias correction ─────────────────
+; t starts at 1 (bias correction divides by 1-β^t, undefined at t=0).
+; Bias-corrected Adam takes more conservative early steps than the
+; uncorrected version (v_hat is correctly larger at small t), so we
+; need more steps at lr=0.001 to see meaningful convergence.
+LEAF R2 #1.0                ; t = 1
+
+LOOP #2000
+  ; grad = p (since f = ||p||² / 2)
+  MOV  R1 R0
+  CALL @adamw_step          ; updates R0 in place; reads t from R2
+  ; t += 1
+  SADD R2 R2 #1.0
+ENDP
+
+ST R0 @p_final
+
+; ── Compare: was f(p) reduced? ────────────────────────────────────
+; loss_initial = ||[1,2,-3,4]||² / 2 = (1+4+9+16)/2 = 15.0
+; loss_final = ||p_final||² / 2 — should be < 15.0
+LD   R1 @p_initial
+SDOT R2 R1 R1
+SCLR R2 R2 #0.5
+ST   R2 @loss_initial      ; expect 15.0
+
+SDOT R3 R0 R0
+SCLR R3 R3 #0.5
+ST   R3 @loss_final         ; expect << 15.0
+
+HALT

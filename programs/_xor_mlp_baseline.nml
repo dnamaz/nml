@@ -1,0 +1,67 @@
+; ═══════════════════════════════════════════════════════════════════════
+; 2-layer MLP — BASELINE (no stdlib, fully hand-coded)
+; Architecture: 2 → 4 (ReLU) → 1 (linear), MSE loss, SGD
+; Task: XOR
+;   x = [[0,0],[0,1],[1,0],[1,1]],  y = [[0],[1],[1],[0]]
+; lr=0.1, epochs=3000
+; ═══════════════════════════════════════════════════════════════════════
+
+; ── Data ──
+ALLC R0 #[4,2] 0.0,0.0,0.0,1.0,1.0,0.0,1.0,1.0
+ALLC R1 #[4,1] 0.0,1.0,1.0,0.0
+
+; ── Init parameters (identical to stdlib version for bit-exact comparison) ──
+ALLC R2 #[2,4] 0.30,-0.20,0.10,-0.40,0.20,0.40,-0.30,0.10
+LEAF R3 #0.0
+ALLC R4 #[4,1] 0.50,-0.30,0.20,0.40
+LEAF R5 #0.0
+
+LOOP #3000
+  ; Forward layer 1: h_pre = x @ W1 + b1; h = relu(h_pre)
+  MMUL R6 R0 R2
+  SADD R6 R6 R3
+  RELU R7 R6
+
+  ; Forward layer 2: pred = h @ W2 + b2
+  MMUL R8 R7 R4
+  SADD R8 R8 R5
+
+  ; Loss gradient: dpred = 2/N * (pred - y), N=4 → 0.5
+  MSUB R9 R8 R1
+  SCLR R9 R9 #0.5
+
+  ; Layer 2 backward
+  TRNS RA R7              ; h^T [4,4]
+  MMUL RB RA R9           ; dW2 = h^T @ dpred  [4,1]
+  RDUC RC R9 #0           ; db2 = sum(dpred)   scalar
+  TRNS RE R4              ; W2^T [1,4]
+  MMUL RG R9 RE           ; dh = dpred @ W2^T  [4,4]
+
+  ; ReLU backward: dh_pre = dh * (h_pre > 0)
+  RELU_BK RH RG R6        ; impl order: Rd Rgrad Rinput
+
+  ; Layer 1 backward
+  TRNS RG R0              ; x^T [2,4]
+  MMUL RI RG RH           ; dW1 = x^T @ dh_pre [2,4]
+  RDUC RJ RH #0           ; db1 = sum(dh_pre)  scalar
+
+  ; SGD updates (in-place)
+  WUPD R2 RI #0.1
+  WUPD R3 RJ #0.1
+  WUPD R4 RB #0.1
+  WUPD R5 RC #0.1
+ENDP
+
+; Final inference: store predictions to compare with stdlib version
+MMUL R6 R0 R2
+SADD R6 R6 R3
+RELU R7 R6
+MMUL R8 R7 R4
+SADD R8 R8 R5
+
+ST R8 @final_pred
+ST R2 @final_W1
+ST R3 @final_b1
+ST R4 @final_W2
+ST R5 @final_b2
+HALT

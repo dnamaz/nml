@@ -149,6 +149,7 @@
 
 #include <string.h>
 #include <math.h>
+#include <ctype.h>
 #include <time.h>
 
 /* Windows (MSVC) compat */
@@ -647,6 +648,221 @@ static void tensor_relu(Tensor *out, const Tensor *t) {
     for (int i = 0; i < t->size; i++) {
         double v = tensor_getd(t, i);
         tensor_setd(out, i, v > 0 ? v : 0);
+    }
+}
+
+/* Shared LCG PRNG. Same constants as DROP's local RNG so streams are
+ * consistent if anyone later seeds via TLOG/META. NOT thread-safe. */
+static unsigned int _nml_rng_seed = 0xC0FFEE15u;
+static inline double _nml_rand_uniform(void) {
+    _nml_rng_seed = _nml_rng_seed * 1664525u + 1013904223u;
+    return (_nml_rng_seed >> 8) / 16777216.0; /* [0,1) */
+}
+/* Box-Muller: returns one normal sample (mean 0, std 1). Generates 2 uniforms;
+ * caches the second for the next call to halve PRNG cost. */
+static inline double _nml_rand_normal(void) {
+    static int have_cache = 0;
+    static double cache = 0.0;
+    if (have_cache) { have_cache = 0; return cache; }
+    double u1 = _nml_rand_uniform();
+    double u2 = _nml_rand_uniform();
+    if (u1 < 1e-300) u1 = 1e-300; /* avoid log(0) */
+    double r = sqrt(-2.0 * log(u1));
+    double theta = 2.0 * 3.14159265358979323846 * u2;
+    cache = r * sin(theta);
+    have_cache = 1;
+    return r * cos(theta);
+}
+
+static void tensor_rand(Tensor *out, double lo, double hi) {
+    double scale = hi - lo;
+    for (int i = 0; i < out->size; i++)
+        tensor_setd(out, i, lo + scale * _nml_rand_uniform());
+}
+
+static void tensor_randn(Tensor *out, double mean, double std) {
+    for (int i = 0; i < out->size; i++)
+        tensor_setd(out, i, mean + std * _nml_rand_normal());
+}
+
+/* ARGMAX/ARGMIN. op_min: 0 = argmax, 1 = argmin. Mirrors tensor_reduce shape rules.
+ * Index is stored as f64 (NML's lingua franca for scalar-ish values). */
+static void tensor_argreduce(Tensor *out, const Tensor *input, int dim, int op_min) {
+    if (dim == -1) {
+        int shape[] = {1};
+        tensor_init_typed(out, 1, shape, NML_F64);
+        double best = tensor_getd(input, 0); int idx = 0;
+        for (int i = 1; i < input->size; i++) {
+            double v = tensor_getd(input, i);
+            if ((!op_min && v > best) || (op_min && v < best)) { best = v; idx = i; }
+        }
+        tensor_setd(out, 0, (double)idx);
+        return;
+    }
+    if (input->ndim == 2) {
+        int rows = input->shape[0], cols = input->shape[1];
+        if (dim == 0) {
+            int shape[] = {1, cols};
+            tensor_init_typed(out, 2, shape, NML_F64);
+            for (int j = 0; j < cols; j++) {
+                double best = tensor_getd(input, j); int idx = 0;
+                for (int i = 1; i < rows; i++) {
+                    double v = tensor_getd(input, i*cols+j);
+                    if ((!op_min && v > best) || (op_min && v < best)) { best = v; idx = i; }
+                }
+                tensor_setd(out, j, (double)idx);
+            }
+        } else {
+            int shape[] = {rows, 1};
+            tensor_init_typed(out, 2, shape, NML_F64);
+            for (int i = 0; i < rows; i++) {
+                double best = tensor_getd(input, i*cols); int idx = 0;
+                for (int j = 1; j < cols; j++) {
+                    double v = tensor_getd(input, i*cols+j);
+                    if ((!op_min && v > best) || (op_min && v < best)) { best = v; idx = j; }
+                }
+                tensor_setd(out, i, (double)idx);
+            }
+        }
+        return;
+    }
+    /* Fallback: treat as flat */
+    int shape[] = {1};
+    tensor_init_typed(out, 1, shape, NML_F64);
+    double best = tensor_getd(input, 0); int idx = 0;
+    for (int i = 1; i < input->size; i++) {
+        double v = tensor_getd(input, i);
+        if ((!op_min && v > best) || (op_min && v < best)) { best = v; idx = i; }
+    }
+    tensor_setd(out, 0, (double)idx);
+}
+
+/* In-place gradient clipping. Computes ||g||₂; if it exceeds max_norm, scales
+ * every element by max_norm / ||g||. Otherwise leaves g unchanged. */
+static void tensor_gclip(Tensor *g, double max_norm) {
+    double sumsq = 0.0;
+    for (int i = 0; i < g->size; i++) {
+        double v = tensor_getd(g, i);
+        sumsq += v * v;
+    }
+    double norm = sqrt(sumsq);
+    if (norm > max_norm && norm > 0.0) {
+        double scale = max_norm / norm;
+        for (int i = 0; i < g->size; i++)
+            tensor_setd(g, i, tensor_getd(g, i) * scale);
+    }
+}
+
+/* RMSNorm: y = (x / sqrt(mean(x²) + eps)) * gamma   (no mean subtraction, no beta) */
+static void tensor_rmsnorm(Tensor *out, const Tensor *input, const Tensor *gamma, double eps) {
+    tensor_copy(out, input);
+    int last_dim = input->shape[input->ndim - 1];
+    int n_groups = input->size / last_dim;
+    for (int g = 0; g < n_groups; g++) {
+        int off = g * last_dim;
+        double sumsq = 0.0;
+        for (int i = 0; i < last_dim; i++) {
+            double v = tensor_getd(input, off + i);
+            sumsq += v * v;
+        }
+        double inv_rms = 1.0 / sqrt(sumsq / last_dim + eps);
+        for (int i = 0; i < last_dim; i++) {
+            double gv = (gamma && i < gamma->size) ? tensor_getd(gamma, i) : 1.0;
+            tensor_setd(out, off + i, tensor_getd(input, off + i) * inv_rms * gv);
+        }
+    }
+}
+
+/* RMSNorm backward WITH γ support, returns BOTH dx and dγ.
+ *   y_i = (x_i / rms) * γ_i,   rms = sqrt(mean(x²) + eps)
+ *
+ * dL/dx_j   = sum_i dL/dy_i * γ_i / rms * (δ_ij - x_i * x_j / (D * rms²))
+ *           = (γ_j * grad_j) / rms - (x_j / (D * rms³)) * sum_i (γ_i * grad_i * x_i)
+ * dL/dγ_i   = sum_b grad[b,i] * x[b,i] / rms[b]   (summed across batch dim)
+ */
+static void tensor_rmsnorm_bk_g(Tensor *out_dx, Tensor *out_dgamma,
+                                const Tensor *grad, const Tensor *input,
+                                const Tensor *gamma, double eps) {
+    int last_dim = input->shape[input->ndim - 1];
+    int n_groups = input->size / last_dim;
+    tensor_init_typed(out_dx, input->ndim, input->shape, NML_F64);
+    int g_shape[] = {last_dim};
+    tensor_init_typed(out_dgamma, 1, g_shape, NML_F64);
+    /* Zero dγ accumulator */
+    for (int i = 0; i < last_dim; i++) tensor_setd(out_dgamma, i, 0.0);
+
+    for (int g = 0; g < n_groups; g++) {
+        int off = g * last_dim;
+        double sumsq = 0.0;
+        for (int i = 0; i < last_dim; i++) {
+            double v = tensor_getd(input, off + i);
+            sumsq += v * v;
+        }
+        double mean_sq = sumsq / last_dim + eps;
+        double inv_rms = 1.0 / sqrt(mean_sq);
+
+        /* dot = sum_i γ_i * grad_i * x_i */
+        double dot = 0.0;
+        for (int i = 0; i < last_dim; i++) {
+            double gv = tensor_getd(gamma, i);
+            dot += gv * tensor_getd(grad, off + i) * tensor_getd(input, off + i);
+        }
+
+        for (int i = 0; i < last_dim; i++) {
+            double xi = tensor_getd(input, off + i);
+            double gi = tensor_getd(grad, off + i);
+            double gv = tensor_getd(gamma, i);
+            double dx = inv_rms * (gv * gi - xi * dot / (last_dim * mean_sq));
+            tensor_setd(out_dx, off + i, dx);
+            /* Accumulate dγ_i = sum_b grad[b,i] * x[b,i] / rms[b] */
+            double dg_contrib = gi * xi * inv_rms;
+            tensor_setd(out_dgamma, i, tensor_getd(out_dgamma, i) + dg_contrib);
+        }
+    }
+}
+
+/* RMSNorm backward (γ=1, no learnable scale tracking).
+ * Reference: dL/dx_i = inv_rms * (dL/dy_i - x_i * (sum_j x_j * dL/dy_j) / (D * (sumsq/D + eps))) */
+static void tensor_rmsnorm_bk(Tensor *out, const Tensor *grad, const Tensor *input, double eps) {
+    int last_dim = input->shape[input->ndim - 1];
+    int n_groups = input->size / last_dim;
+    tensor_init_typed(out, input->ndim, input->shape, NML_F64);
+    for (int g = 0; g < n_groups; g++) {
+        int off = g * last_dim;
+        double sumsq = 0.0;
+        for (int i = 0; i < last_dim; i++) {
+            double v = tensor_getd(input, off + i);
+            sumsq += v * v;
+        }
+        double mean_sq = sumsq / last_dim + eps;
+        double inv_rms = 1.0 / sqrt(mean_sq);
+        double dot = 0.0;
+        for (int i = 0; i < last_dim; i++)
+            dot += tensor_getd(input, off + i) * tensor_getd(grad, off + i);
+        for (int i = 0; i < last_dim; i++) {
+            double xi = tensor_getd(input, off + i);
+            double gi = tensor_getd(grad, off + i);
+            double val = inv_rms * (gi - xi * dot / (last_dim * mean_sq));
+            tensor_setd(out, off + i, val);
+        }
+    }
+}
+
+static void tensor_lrelu(Tensor *out, const Tensor *t, double alpha) {
+    tensor_copy(out, t);
+    for (int i = 0; i < t->size; i++) {
+        double v = tensor_getd(t, i);
+        tensor_setd(out, i, v > 0 ? v : alpha * v);
+    }
+}
+
+static void tensor_lrelu_bk(Tensor *out, const Tensor *grad, const Tensor *input, double alpha) {
+    int n = grad->size < input->size ? grad->size : input->size;
+    tensor_init_typed(out, input->ndim, input->shape, NML_F64);
+    for (int i = 0; i < n; i++) {
+        double g = tensor_getd(grad, i);
+        double x = tensor_getd(input, i);
+        tensor_setd(out, i, x > 0 ? g : alpha * g);
     }
 }
 
@@ -1152,6 +1368,43 @@ static void tensor_clamp(Tensor *out, const Tensor *input, float lo, float hi) {
     }
 }
 
+static void tensor_rsqrt(Tensor *out, const Tensor *input) {
+    tensor_copy(out, input);
+    for (int i = 0; i < input->size; i++) {
+        double v = tensor_getd(input, i);
+        tensor_setd(out, i, 1.0 / sqrt(v));
+    }
+}
+
+static void tensor_rcp(Tensor *out, const Tensor *input) {
+    tensor_copy(out, input);
+    for (int i = 0; i < input->size; i++) {
+        double v = tensor_getd(input, i);
+        tensor_setd(out, i, 1.0 / v);
+    }
+}
+
+static void tensor_pows(Tensor *out, const Tensor *input, double exponent) {
+    tensor_copy(out, input);
+    for (int i = 0; i < input->size; i++) {
+        double v = tensor_getd(input, i);
+        tensor_setd(out, i, pow(v, exponent));
+    }
+}
+
+/* POWR: element-wise pow with exponent from a register (scalar — uses [0]).
+ * Use case: pow(β, t) where β is a constant scalar tensor and t is a step
+ * counter held in a 1-element register. Required for proper Adam bias
+ * correction since POWS only takes immediate exponents. */
+static void tensor_powr(Tensor *out, const Tensor *input, const Tensor *exp_scalar) {
+    double exponent = tensor_getd(exp_scalar, 0);
+    tensor_copy(out, input);
+    for (int i = 0; i < input->size; i++) {
+        double v = tensor_getd(input, i);
+        tensor_setd(out, i, pow(v, exponent));
+    }
+}
+
 #define CMP_GT 0
 #define CMP_LT 1
 #define CMP_GE 2
@@ -1234,10 +1487,12 @@ typedef enum {
     OP_TRAP,
     /* Extension: NML-V Vision (4) */
     OP_CONV, OP_POOL, OP_UPSC, OP_PADZ,
-    /* Extension: NML-T Transformer (4) */
-    OP_ATTN, OP_NORM, OP_EMBD, OP_GELU,
-    /* Extension: NML-R Reduction (4) */
+    /* Extension: NML-T Transformer (5) */
+    OP_ATTN, OP_NORM, OP_EMBD, OP_GELU, OP_RMSNORM,
+    /* Extension: NML-R Reduction (12) */
     OP_RDUC, OP_WHER, OP_CLMP, OP_CMPR,
+    OP_RSQRT, OP_RCP, OP_POWS, OP_POWR,
+    OP_ARGMAX, OP_ARGMIN, OP_RAND, OP_RANDN,
     /* Extension: NML-S Signal (2) */
     OP_FFT,  OP_FILT,
 #ifndef NML_NO_M2M
@@ -1258,6 +1513,10 @@ typedef enum {
     OP_RELUBK, OP_SIGMBK, OP_TANHBK, OP_GELUBK, OP_SOFTBK,
     OP_MMULBK, OP_CONVBK, OP_POOLBK, OP_NORMBK, OP_ATTNBK,
     OP_TNDEEP,
+    /* Leaky ReLU forward + backward — α as immediate */
+    OP_LRELU, OP_LRELUBK,
+    /* Gradient clipping (in-place L2-norm clip), RMSNorm backward, RMSNorm backward with γ grad */
+    OP_GCLIP, OP_RMSNORMBK, OP_RMSNORMBKG,
     /* Extension: NML-TR v0.9 — config-driven training + forward-only inference */
     OP_TLOG,   /* TLOG #n        — set print-every-N-epochs flag for next training call */
     OP_TRAIN,  /* TRAIN RS       — config-driven training (reads 6-element tensor from RS) */
@@ -1271,6 +1530,73 @@ typedef enum {
 } Opcode;
 
 typedef struct { const char *name; Opcode code; const char *ext; } OpcodeEntry;
+
+/* Minimum operand count (excluding the mnemonic) that the parse switch reads
+ * unconditionally for each opcode. Enforced before the switch runs, so a short
+ * instruction is a clean assembly error instead of a read past the token array.
+ * Mirrors _OPERAND_COUNTS in transpilers/nml_grammar.py — keep the two in sync.
+ * Opcodes absent from this table default to 0 (no required operands). */
+static int opcode_min_operands(Opcode op) {
+    switch (op) {
+        /* 5 operands */
+#ifndef NML_NO_TRAINING
+        case OP_RMSNORMBKG:
+#endif
+            return 5;
+        /* 4 operands */
+#ifndef NML_NO_TRAINING
+        case OP_CONVBK: case OP_MMULBK:
+#endif
+            return 4;
+        /* 3 operands */
+        case OP_ATTN: case OP_CONV: case OP_EDIV: case OP_EMBD:
+        case OP_EMUL: case OP_FFT: case OP_FILT: case OP_MADD:
+        case OP_MERG: case OP_MMUL: case OP_MSUB: case OP_POWR:
+        case OP_POWS: case OP_RSHP: case OP_SADD: case OP_SCLR:
+        case OP_SDIV: case OP_SDOT: case OP_SSUB: case OP_WHER:
+#ifndef NML_NO_M2M
+        case OP_DIST: case OP_GATH: case OP_PROJ: case OP_SCAT:
+#endif
+#ifndef NML_NO_GENERAL
+        case OP_MOD:
+#endif
+#ifndef NML_NO_TRAINING
+        case OP_ATTNBK: case OP_BKWD: case OP_GELUBK: case OP_LOSS:
+        case OP_LRELUBK: case OP_NORMBK: case OP_POOLBK: case OP_RELUBK:
+        case OP_RMSNORMBK: case OP_SIGMBK: case OP_SOFTBK: case OP_TANHBK:
+#endif
+            return 3;
+        /* 2 operands */
+        case OP_ALLC: case OP_ARGMAX: case OP_ARGMIN: case OP_CLMP:
+        case OP_CMPF: case OP_CMPR: case OP_GELU: case OP_LD:
+        case OP_LEAF: case OP_MOV: case OP_NORM: case OP_PADZ:
+        case OP_POOL: case OP_RCP: case OP_RDUC: case OP_RMSNORM:
+        case OP_RSQRT: case OP_ST: case OP_UPSC:
+#ifndef NML_NO_M2M
+        case OP_VOTE:
+#endif
+#ifndef NML_NO_GENERAL
+        case OP_BNOT: case OP_FTOI: case OP_ITOF:
+#endif
+#ifndef NML_NO_TRAINING
+        case OP_BN: case OP_DROP: case OP_GCLIP: case OP_LRELU:
+        case OP_TNET:
+#endif
+            return 2;
+        /* 1 operand */
+        case OP_CALL: case OP_JMPF: case OP_JMPT: case OP_JUMP:
+        case OP_LOOP: case OP_RAND: case OP_RANDN: case OP_TACC:
+#ifndef NML_NO_GENERAL
+        case OP_SYS:
+#endif
+#ifndef NML_NO_TRAINING
+        case OP_WUPD:
+#endif
+            return 1;
+        default:
+            return 0;
+    }
+}
 
 static const OpcodeEntry OPCODE_TABLE[] = {
     /* Core — original 28 */
@@ -1296,9 +1622,14 @@ static const OpcodeEntry OPCODE_TABLE[] = {
     /* NML-T */
     {"ATTN", OP_ATTN, "NML-T"}, {"NORM", OP_NORM, "NML-T"},
     {"EMBD", OP_EMBD, "NML-T"}, {"GELU", OP_GELU, "NML-T"},
+    {"RMSNORM", OP_RMSNORM, "NML-T"},
     /* NML-R */
     {"RDUC", OP_RDUC, "NML-R"}, {"WHER", OP_WHER, "NML-R"},
     {"CLMP", OP_CLMP, "NML-R"}, {"CMPR", OP_CMPR, "NML-R"},
+    {"RSQRT", OP_RSQRT, "NML-R"}, {"RCP", OP_RCP, "NML-R"}, {"POWS", OP_POWS, "NML-R"},
+    {"POWR", OP_POWR, "NML-R"}, {"POWER_REG", OP_POWR, "NML-R"},
+    {"ARGMAX", OP_ARGMAX, "NML-R"}, {"ARGMIN", OP_ARGMIN, "NML-R"},
+    {"RAND", OP_RAND, "NML-R"}, {"RANDN", OP_RANDN, "NML-R"},
     /* NML-S */
     {"FFT",  OP_FFT,  "NML-S"}, {"FILT", OP_FILT, "NML-S"},
 #ifndef NML_NO_M2M
@@ -1372,6 +1703,23 @@ static const OpcodeEntry OPCODE_TABLE[] = {
     {"\xe2\x8a\xbb", OP_WHER, "NML-R"},  /* ⊻ */
     {"\xe2\x8a\xa7", OP_CLMP, "NML-R"},  /* ⊧ */
     {"\xe2\x8a\x9c", OP_CMPR, "NML-R"},  /* ⊜ */
+    /* NML-R v0.11 symbolic: math + inference + random */
+    {"\xe2\x88\x9a",         OP_RSQRT,  "NML-R"},  /* √ */
+    {"\xe2\x85\x9f",         OP_RCP,    "NML-R"},  /* ⅟ */
+    {"\xe2\x8c\x83",         OP_POWS,   "NML-R"},  /* ⌃ */
+    {"\xe2\x8c\x83\xca\xb3", OP_POWR,   "NML-R"},  /* ⌃ʳ */
+    {"\xe2\x86\xa5",         OP_ARGMAX, "NML-R"},  /* ↥ */
+    {"\xe2\x86\xa7",         OP_ARGMIN, "NML-R"},  /* ↧ */
+    {"\xe2\x9a\x82",         OP_RAND,   "NML-R"},  /* ⚂ */
+    {"\xe2\x9a\x84",         OP_RANDN,  "NML-R"},  /* ⚄ */
+    /* NML-T v0.11 symbolic: RMSNorm */
+    {"\xe2\xab\xbc",         OP_RMSNORM, "NML-T"}, /* ⫼ */
+    /* NML-TR v0.11 symbolic: leaky ReLU + grad clip + RMSNorm backward */
+    {"\xe2\x8c\x90\xe2\x82\x97",         OP_LRELU,    "NML-TR"}, /* ⌐ₗ */
+    {"\xe2\x8c\x90\xe2\x82\x97\xcb\x88", OP_LRELUBK,  "NML-TR"}, /* ⌐ₗˈ */
+    {"\xe2\xab\xbe",                     OP_GCLIP,    "NML-TR"}, /* ⫾ */
+    {"\xe2\xab\xbc\xcb\x88",             OP_RMSNORMBK,  "NML-TR"}, /* ⫼ˈ */
+    {"\xe2\xab\xbc\xce\x93\xcb\x88",     OP_RMSNORMBKG, "NML-TR"}, /* ⫼Γˈ */
     /* NML-S symbolic */
     {"\xe2\x88\xbf", OP_FFT,  "NML-S"},  /* ∿ */
     {"\xe2\x8b\x90", OP_FILT, "NML-S"},  /* ⋐ */
@@ -1446,6 +1794,9 @@ static const OpcodeEntry OPCODE_TABLE[] = {
     {"WHERE",           OP_WHER, "NML-R"},
     {"CLAMP",           OP_CLMP, "NML-R"},
     {"MASK_COMPARE",    OP_CMPR, "NML-R"},
+    {"RECIP_SQRT",      OP_RSQRT, "NML-R"},
+    {"RECIPROCAL",      OP_RCP,   "NML-R"},
+    {"POWER_SCALAR",    OP_POWS,  "NML-R"},
     {"FOURIER",         OP_FFT,  "NML-S"},
     {"FILTER",          OP_FILT, "NML-S"},
 #ifndef NML_NO_M2M
@@ -1495,6 +1846,23 @@ static const OpcodeEntry OPCODE_TABLE[] = {
     {"CONVBK", OP_CONVBK, "NML-TR"}, {"POOLBK", OP_POOLBK, "NML-TR"},
     {"NORMBK", OP_NORMBK, "NML-TR"}, {"ATTNBK", OP_ATTNBK, "NML-TR"},
     {"TNDEEP", OP_TNDEEP, "NML-TR"},
+    {"LRELU",  OP_LRELU,  "NML-TR"}, {"LRELUBK", OP_LRELUBK, "NML-TR"},
+    {"LRELU_BK", OP_LRELUBK, "NML-TR"},
+    {"LEAKY_RELU", OP_LRELU, "NML-TR"},
+    {"LEAKY_RELU_BACKWARD", OP_LRELUBK, "NML-TR"},
+    {"GCLIP", OP_GCLIP, "NML-TR"},
+    {"GRAD_CLIP", OP_GCLIP, "NML-TR"},
+    {"RMSNORMBK", OP_RMSNORMBK, "NML-TR"},
+    {"RMSNORM_BK", OP_RMSNORMBK, "NML-TR"},
+    {"RMSNORMBKG", OP_RMSNORMBKG, "NML-TR"},
+    {"RMSNORM_BK_G", OP_RMSNORMBKG, "NML-TR"},
+    {"RMSNORM_BACKWARD_FULL", OP_RMSNORMBKG, "NML-TR"},
+    {"RMS_NORM", OP_RMSNORM, "NML-T"},
+    {"RMS_NORM_BACKWARD", OP_RMSNORMBK, "NML-TR"},
+    {"RANDOM_UNIFORM", OP_RAND, "NML-R"},
+    {"RANDOM_NORMAL", OP_RANDN, "NML-R"},
+    {"ARG_MAX", OP_ARGMAX, "NML-R"},
+    {"ARG_MIN", OP_ARGMIN, "NML-R"},
     /* NML-TR Symbolic */
     {"\xe2\x88\x87", OP_BKWD, "NML-TR"},   /* ∇ nabla */
     {"\xe2\x9f\xb3", OP_WUPD, "NML-TR"},   /* ⟳ clockwise */
@@ -1612,9 +1980,13 @@ typedef struct {
     int    used;
 } MemorySlot;
 
+/* One extra slot past the architectural register file acts as a discard sink so
+ * that an out-of-range register index (notably the -1 "no register" sentinel on
+ * an optional operand) degrades to a harmless write instead of clobbering
+ * memory in front of the VM. See the REG()/RVALID() macros. */
 typedef struct {
-    Tensor      regs[NML_MAX_REGISTERS];
-    int         reg_valid[NML_MAX_REGISTERS];
+    Tensor      regs[NML_MAX_REGISTERS + 1];
+    int         reg_valid[NML_MAX_REGISTERS + 1];
     MemorySlot  memory[NML_MAX_MEMORY_SLOTS];
     int         mem_count;
     Instruction program[NML_MAX_INSTRUCTIONS];
@@ -1651,7 +2023,7 @@ typedef struct {
 #define EXT_TRAINING    0x40
 
 static void vm_cleanup(VM *vm) {
-    for (int i = 0; i < NML_MAX_REGISTERS; i++)
+    for (int i = 0; i <= NML_MAX_REGISTERS; i++)  /* <= : also frees the discard slot */
         tensor_free(&vm->regs[i]);
     for (int i = 0; i < vm->mem_count; i++)
         tensor_free(&vm->memory[i].tensor);
@@ -1750,6 +2122,15 @@ static const struct { const char *sym; int idx; } GREEK_REGS[] = {
     {NULL, -1}
 };
 
+/* Inverse of parse_register(): R0-R9 for 0-9, RA-RV for 10-31.
+ * Must stay in sync with parse_register() so that any register name the runtime
+ * prints can be pasted straight back into a program. */
+static void format_register(char *buf, size_t n, int idx) {
+    if (idx >= 0 && idx < 10)                     snprintf(buf, n, "R%d", idx);
+    else if (idx >= 10 && idx < NML_MAX_REGISTERS) snprintf(buf, n, "R%c", 'A' + idx - 10);
+    else                                          snprintf(buf, n, "R?%d", idx);
+}
+
 static int parse_register(const char *s) {
     /* Strip optional :type annotation (e.g. R0:currency → R0) */
     char buf[32];
@@ -1804,13 +2185,27 @@ static int is_compact_delim(const char *p) {
         && (unsigned char)p[1] == 0xB6;
 }
 
+#define NML_MAX_CODE_LABELS   256
+#define NML_MAX_LABEL_PATCHES 512
+
 static int vm_assemble(VM *vm, const char *source) {
     char line[NML_MAX_LINE_LEN];
     const char *p = source;
     vm->program_len = 0;
 
+    /* Code-label table: resolves `:label` declarations and `@label` targets
+     * for CALL / JMPT / JMPF / JUMP. Separate from the memory-slot namespace
+     * used by LD/ST. Labels are assemble-time only; they collapse to the
+     * same signed integer offset stored in `instr->imm` for numeric jumps. */
+    struct { char name[NML_MAX_LABEL_LEN]; int pc; } code_labels[NML_MAX_CODE_LABELS];
+    int code_label_count = 0;
+    struct { int instr_pc; char name[NML_MAX_LABEL_LEN]; } label_patches[NML_MAX_LABEL_PATCHES];
+    int label_patch_count = 0;
+
+    int line_no = 0;
     while (*p) {
         int i = 0;
+        line_no++;
         while (*p && *p != '\n' && !is_compact_delim(p) && i < NML_MAX_LINE_LEN - 1)
             line[i++] = *p++;
         line[i] = '\0';
@@ -1826,11 +2221,43 @@ static int vm_assemble(VM *vm, const char *source) {
         while (end > start && (*end == ' ' || *end == '\t' || *end == '\r')) *end-- = '\0';
         if (strlen(start) == 0) continue;
 
+        /* Code label declaration: `:name` on its own line. No instruction is
+         * emitted; the label binds to the PC of the next instruction. */
+        if (start[0] == ':') {
+            char *name = start + 1;
+            while (*name == ' ' || *name == '\t') name++;
+            if (*name == '\0') {
+                fprintf(stderr, "ERROR: empty label declaration\n");
+                return NML_ERR_ASSEMBLE;
+            }
+            if (strchr(name, ' ') || strchr(name, '\t')) {
+                fprintf(stderr, "ERROR: label '%s' must be on its own line (no trailing tokens)\n", name);
+                return NML_ERR_ASSEMBLE;
+            }
+            for (int li = 0; li < code_label_count; li++) {
+                if (strcmp(code_labels[li].name, name) == 0) {
+                    fprintf(stderr, "ERROR: duplicate label ':%s'\n", name);
+                    return NML_ERR_ASSEMBLE;
+                }
+            }
+            if (code_label_count >= NML_MAX_CODE_LABELS) {
+                fprintf(stderr, "ERROR: too many code labels (max %d)\n", NML_MAX_CODE_LABELS);
+                return NML_ERR_ASSEMBLE;
+            }
+            snprintf(code_labels[code_label_count].name, NML_MAX_LABEL_LEN, "%s", name);
+            code_labels[code_label_count].pc = vm->program_len;
+            code_label_count++;
+            continue;
+        }
+
         char *tokens[8];
         int ntokens = 0;
         char *tok = strtok(start, " \t");
         while (tok && ntokens < 8) { tokens[ntokens++] = tok; tok = strtok(NULL, " \t"); }
         if (ntokens == 0) continue;
+        /* Point unused slots at "" so that an optional-operand probe on a short
+         * instruction reads an empty string rather than uninitialised stack. */
+        for (int t = ntokens; t < 8; t++) tokens[t] = (char *)"";
 
         if (vm->program_len >= NML_MAX_INSTRUCTIONS) {
             fprintf(stderr, "ERROR: Program exceeds %d instructions\n", NML_MAX_INSTRUCTIONS);
@@ -1840,10 +2267,45 @@ static int vm_assemble(VM *vm, const char *source) {
         Instruction *instr = &vm->program[vm->program_len];
         memset(instr, 0, sizeof(Instruction));
 
-        int is_sctr = (strcmp(tokens[0], "SCTR") == 0);
+        /* strcasecmp, not strcmp: parse_opcode() resolves mnemonics
+         * case-insensitively, so 'sctr' must get the same operand order as
+         * 'SCTR'. With strcmp the swap silently did not happen and the store
+         * landed in the wrong tensor. */
+        int is_sctr = (strcasecmp(tokens[0], "SCTR") == 0);
         int op = parse_opcode(tokens[0]);
         if (op < 0) { fprintf(stderr, "ERROR: Unknown opcode '%s'\n", tokens[0]); return NML_ERR_ASSEMBLE; }
         instr->op = op;
+
+        /* Arity check before the switch: the per-opcode parse code reads its
+         * required operands unconditionally. */
+        {
+            int need = opcode_min_operands((Opcode)op);
+            if (ntokens - 1 < need) {
+                fprintf(stderr, "ERROR: line %d: %s expects at least %d operand%s, got %d\n",
+                        line_no, tokens[0], need, need == 1 ? "" : "s", ntokens - 1);
+                return NML_ERR_ASSEMBLE;
+            }
+        }
+
+        /* Reject register-shaped operands the parser cannot resolve. Without
+         * this, parse_register() returns the -1 "no register" sentinel and a
+         * typo such as R1A or R10 silently becomes a discarded operand.
+         * Skipped for opcodes whose operands are bare fragment/metadata names. */
+        if (op != OP_FRAG && op != OP_ENDF && op != OP_LINK &&
+            op != OP_META && op != OP_PTCH && op != OP_SIGN) {
+            for (int t = 1; t < ntokens; t++) {
+                const char *tk = tokens[t];
+                if (tk[0] != 'R' && tk[0] != 'r') continue;
+                int alnum = 1;
+                for (const char *p = tk; *p; p++)
+                    if (!isalnum((unsigned char)*p)) { alnum = 0; break; }
+                if (!alnum) continue;              /* @label, #imm, R0:type, … */
+                if (parse_register(tk) >= 0) continue;
+                fprintf(stderr, "ERROR: line %d: unknown register '%s' in %s "
+                                "(valid: R0-R9, RA-RV)\n", line_no, tk, tokens[0]);
+                return NML_ERR_ASSEMBLE;
+            }
+        }
 
         switch (instr->op) {
             /* 3-register: MMUL MADD MSUB EMUL SDOT EDIV */
@@ -2059,7 +2521,19 @@ static int vm_assemble(VM *vm, const char *source) {
                 }
                 break;
             case OP_JMPT: case OP_JMPF: case OP_JUMP: case OP_CALL:
-                instr->imm = parse_imm(tokens[1]);
+                if (tokens[1][0] == '@') {
+                    const char *lname = tokens[1] + 1;
+                    if (label_patch_count >= NML_MAX_LABEL_PATCHES) {
+                        fprintf(stderr, "ERROR: too many label references (max %d)\n", NML_MAX_LABEL_PATCHES);
+                        return NML_ERR_ASSEMBLE;
+                    }
+                    label_patches[label_patch_count].instr_pc = vm->program_len;
+                    snprintf(label_patches[label_patch_count].name, NML_MAX_LABEL_LEN, "%s", lname);
+                    label_patch_count++;
+                    instr->imm = 0.0; /* resolved after full pass */
+                } else {
+                    instr->imm = parse_imm(tokens[1]);
+                }
                 break;
 
             /* NML-V Vision */
@@ -2133,6 +2607,36 @@ static int vm_assemble(VM *vm, const char *source) {
                 instr->reg[1] = parse_register(tokens[2]);
                 instr->imm = ntokens > 3 ? parse_imm(tokens[3]) : 0.0f;
                 instr->int_params[0] = ntokens > 4 ? (int)parse_imm(tokens[4]) : 0;
+                break;
+            /* RSQRT Rd Rs  — Rd[i] = 1/sqrt(Rs[i]) */
+            case OP_RSQRT: case OP_RCP:
+                instr->reg[0] = parse_register(tokens[1]);
+                instr->reg[1] = parse_register(tokens[2]);
+                break;
+            /* POWS Rd Rs #exp  — Rd[i] = Rs[i]^exp (immediate exponent) */
+            case OP_POWS:
+                instr->reg[0] = parse_register(tokens[1]);
+                instr->reg[1] = parse_register(tokens[2]);
+                instr->imm = parse_imm(tokens[3]);
+                break;
+            /* POWR Rd Rs Rexp — Rd[i] = Rs[i]^Rexp[0] (exponent from scalar register) */
+            case OP_POWR:
+                instr->reg[0] = parse_register(tokens[1]);
+                instr->reg[1] = parse_register(tokens[2]);
+                instr->reg[2] = parse_register(tokens[3]);
+                break;
+            /* ARGMAX/ARGMIN Rd Rs [#dim]  — index of max/min along dim */
+            case OP_ARGMAX: case OP_ARGMIN:
+                instr->reg[0] = parse_register(tokens[1]);
+                instr->reg[1] = parse_register(tokens[2]);
+                instr->int_params[0] = ntokens > 3 ? (int)parse_imm(tokens[3]) : -1;
+                break;
+            /* RAND  Rd [#lo] [#hi]    — fill Rd uniform in [lo,hi); defaults [0,1) */
+            /* RANDN Rd [#mean] [#std] — fill Rd normal(mean,std); defaults (0,1) */
+            case OP_RAND: case OP_RANDN:
+                instr->reg[0] = parse_register(tokens[1]);
+                instr->imm  = ntokens > 2 ? parse_imm(tokens[2]) : (instr->op == OP_RAND ? 0.0 : 0.0);
+                instr->imm2 = ntokens > 3 ? parse_imm(tokens[3]) : (instr->op == OP_RAND ? 1.0 : 1.0);
                 break;
 #endif
             /* NML-S Signal */
@@ -2307,6 +2811,54 @@ static int vm_assemble(VM *vm, const char *source) {
                 instr->reg[1] = parse_register(tokens[2]);
                 instr->reg[2] = parse_register(tokens[3]);
                 break;
+            /* LRELU Rd Rs #alpha — leaky ReLU forward, default α=0.01 if omitted */
+            case OP_LRELU:
+                instr->reg[0] = parse_register(tokens[1]);
+                instr->reg[1] = parse_register(tokens[2]);
+                instr->imm = ntokens > 3 ? parse_imm(tokens[3]) : 0.01;
+                break;
+            /* LRELU_BK Rd Rgrad Rinput #alpha — must match the α used in forward.
+             * Default 0.01 if omitted (match forward default). */
+            case OP_LRELUBK:
+                instr->reg[0] = parse_register(tokens[1]);
+                instr->reg[1] = parse_register(tokens[2]);
+                instr->reg[2] = parse_register(tokens[3]);
+                instr->imm = ntokens > 4 ? parse_imm(tokens[4]) : 0.01;
+                break;
+            /* GCLIP Rd #max_norm — in-place L2-norm gradient clip on Rd */
+            case OP_GCLIP:
+                instr->reg[0] = parse_register(tokens[1]);
+                instr->imm = parse_imm(tokens[2]);
+                break;
+            /* RMSNORM Rd Rs [Rgamma] [#eps] — RMS norm; reg[2]=-1 if no gamma; default eps=1e-6 */
+            case OP_RMSNORM:
+                instr->reg[0] = parse_register(tokens[1]);
+                instr->reg[1] = parse_register(tokens[2]);
+                instr->reg[2] = (ntokens > 3 && is_register_token(tokens[3])) ? parse_register(tokens[3]) : -1;
+                {
+                    int eps_idx = (instr->reg[2] >= 0) ? 4 : 3;
+                    instr->imm = (ntokens > eps_idx) ? parse_imm(tokens[eps_idx]) : 1e-6;
+                }
+                break;
+            /* RMSNORM_BK Rd Rgrad Rinput [#eps] — γ=1 fast path; computes dx only */
+            case OP_RMSNORMBK:
+                instr->reg[0] = parse_register(tokens[1]);
+                instr->reg[1] = parse_register(tokens[2]);
+                instr->reg[2] = parse_register(tokens[3]);
+                instr->imm = ntokens > 4 ? parse_imm(tokens[4]) : 1e-6;
+                break;
+            /* RMSNORM_BK_G Rd_dx Rd_dgamma Rgrad Rinput Rgamma [#eps]
+             * Full backward: writes dx into Rd_dx, dγ into Rd_dgamma.
+             * Note: Rd_dgamma is reg[1], Rgrad is now reg[2], Rinput is int_params[0],
+             *       Rgamma is int_params[1] (carrying 4 register operands). */
+            case OP_RMSNORMBKG:
+                instr->reg[0]        = parse_register(tokens[1]);   /* Rd_dx */
+                instr->reg[1]        = parse_register(tokens[2]);   /* Rd_dgamma */
+                instr->reg[2]        = parse_register(tokens[3]);   /* Rgrad */
+                instr->int_params[0] = parse_register(tokens[4]);   /* Rinput */
+                instr->int_params[1] = parse_register(tokens[5]);   /* Rgamma */
+                instr->imm = ntokens > 6 ? parse_imm(tokens[6]) : 1e-6;
+                break;
             /* MMULBK Rd_dinput Rd_dweight Rgrad Rinput Rweight */
             case OP_MMULBK:
                 instr->reg[0] = parse_register(tokens[1]);
@@ -2424,6 +2976,27 @@ static int vm_assemble(VM *vm, const char *source) {
         }
         vm->program_len++;
     }
+
+    /* Resolve queued `@label` references into signed offsets.
+     * Runtime: vm->pc += imm; then the dispatch loop does pc++.
+     * Landing PC = I + imm + 1, so to reach target T: imm = T - I - 1. */
+    for (int pi = 0; pi < label_patch_count; pi++) {
+        int target = -1;
+        for (int li = 0; li < code_label_count; li++) {
+            if (strcmp(code_labels[li].name, label_patches[pi].name) == 0) {
+                target = code_labels[li].pc;
+                break;
+            }
+        }
+        if (target < 0) {
+            fprintf(stderr, "ERROR: unresolved label '@%s' at instruction %d\n",
+                    label_patches[pi].name, label_patches[pi].instr_pc);
+            return NML_ERR_ASSEMBLE;
+        }
+        vm->program[label_patches[pi].instr_pc].imm =
+            (double)(target - label_patches[pi].instr_pc - 1);
+    }
+
     return vm->program_len;
 }
 
@@ -2490,21 +3063,55 @@ static int vm_resolve_fragments(VM *vm, const char *entry_fragment) {
         return NML_OK;
     }
 
+    /* Pass 1b: reject cyclic LINKs on the fragment graph before expanding.
+     * Doing this statically catches every cycle with a useful message; the
+     * expansion loop below can only ever notice one by running out of
+     * instruction slots, which reports an unrelated error. */
+    {
+        signed char colour[NML_MAX_FRAGMENTS];   /* 0 unvisited, 1 on stack, 2 done */
+        int stack[NML_MAX_FRAGMENTS], edge[NML_MAX_FRAGMENTS];
+        memset(colour, 0, sizeof(colour));
+        for (int root = 0; root < frag_count; root++) {
+            if (colour[root]) continue;
+            int sp = 0;
+            stack[0] = root; edge[0] = frags[root].start; colour[root] = 1;
+            while (sp >= 0) {
+                int f = stack[sp];
+                if (edge[sp] >= frags[f].end) { colour[f] = 2; sp--; continue; }
+                Instruction *li = &vm->program[edge[sp]++];
+                if (li->op != OP_LINK) continue;
+                const char *ln = li->addr[0] == '@' ? li->addr + 1 : li->addr;
+                int t = -1;
+                for (int g = 0; g < frag_count; g++)
+                    if (strcmp(frags[g].name, ln) == 0) { t = g; break; }
+                if (t < 0) continue;             /* unknown name: reported during expansion */
+                if (colour[t] == 1) {
+                    fprintf(stderr, "ERROR: Circular LINK detected: fragment '%s' "
+                                    "eventually links back to itself\n", frags[t].name);
+                    return NML_ERR_ASSEMBLE;
+                }
+                if (colour[t] == 0 && sp + 1 < NML_MAX_FRAGMENTS) {
+                    colour[t] = 1; sp++; stack[sp] = t; edge[sp] = frags[t].start;
+                }
+            }
+        }
+    }
+
     /* Pass 2: Expand the entry fragment, resolving LINKs inline */
     /* Heap-allocate to avoid stack overflow (each Instruction is ~272 bytes) */
     Instruction *expanded = (Instruction *)malloc(NML_MAX_INSTRUCTIONS * sizeof(Instruction));
     if (!expanded) return NML_ERR_MEMORY;
     int exp_len = 0;
 
-    /* Helper: copy fragment body into expanded, recursively resolving LINKs */
-    /* Use a stack to prevent infinite recursion */
-    int link_stack[NML_MAX_FRAGMENTS];
-    int link_depth = 0;
+    /* Original program index of each emitted instruction, so that relative jump
+     * offsets (resolved before expansion) can be rebased afterwards. */
+    int *orig_of = (int *)malloc(NML_MAX_INSTRUCTIONS * sizeof(int));
+    if (!orig_of) { free(expanded); return NML_ERR_MEMORY; }
 
     /* Iterative expansion using a work queue */
     typedef struct { int frag_idx; int pos; } WorkItem;
     WorkItem *work = (WorkItem *)malloc(NML_MAX_INSTRUCTIONS * sizeof(WorkItem));
-    if (!work) { free(expanded); return NML_ERR_MEMORY; }
+    if (!work) { free(expanded); free(orig_of); return NML_ERR_MEMORY; }
     int work_len = 0;
 
     /* Seed with the entry fragment's instructions */
@@ -2533,16 +3140,9 @@ static int vm_resolve_fragments(VM *vm, const char *entry_fragment) {
             }
             if (found < 0) {
                 fprintf(stderr, "ERROR: LINK references unknown fragment '%s'\n", link_name);
-                free(expanded); free(work); return NML_ERR_ASSEMBLE;
+                free(expanded); free(work); free(orig_of); return NML_ERR_ASSEMBLE;
             }
-
-            /* Check for circular references */
-            for (int d = 0; d < link_depth; d++) {
-                if (link_stack[d] == found) {
-                    fprintf(stderr, "ERROR: Circular LINK detected for fragment '%s'\n", link_name);
-                    free(expanded); free(work); return NML_ERR_ASSEMBLE;
-                }
-            }
+            /* Cycles are rejected up front by the pass-1b graph check. */
 
             /* Insert the fragment's instructions into the work queue */
             int frag_len = frags[found].end - frags[found].start;
@@ -2566,8 +3166,36 @@ static int vm_resolve_fragments(VM *vm, const char *entry_fragment) {
             /* Skip fragment markers */
             continue;
         } else {
+            orig_of[exp_len] = idx;
             expanded[exp_len++] = *ins;
         }
+    }
+
+    /* Rebase relative jump offsets.
+     * Offsets were resolved against pre-expansion indices; inlining a LINK
+     * shifts every instruction after it, so a jump spanning a LINK would
+     * otherwise land somewhere in the middle of the inlined body. */
+    for (int e = 0; e < exp_len; e++) {
+        Instruction *ji = &expanded[e];
+        if (ji->op != OP_JMPT && ji->op != OP_JMPF &&
+            ji->op != OP_JUMP && ji->op != OP_CALL) continue;
+        /* Jumps execute as pc += imm followed by the dispatch loop's pc++,
+         * so imm is (target - site - 1). */
+        int want = orig_of[e] + (int)ji->imm + 1;
+        /* Search outward from e for the copy of `want` belonging to this
+         * inlining (a fragment linked twice appears more than once). */
+        int hit = -1;
+        for (int d = 0; d < exp_len && hit < 0; d++) {
+            if (e - d >= 0      && orig_of[e - d] == want) hit = e - d;
+            else if (e + d < exp_len && orig_of[e + d] == want) hit = e + d;
+        }
+        if (hit < 0) {
+            fprintf(stderr, "ERROR: jump at expanded instruction %d targets source "
+                            "instruction %d, which is not part of the expanded program "
+                            "(jumps may not cross a FRAG boundary)\n", e, want);
+            free(expanded); free(work); free(orig_of); return NML_ERR_ASSEMBLE;
+        }
+        ji->imm = (double)(hit - e - 1);
     }
 
     /* Replace the program with the expanded version */
@@ -2576,6 +3204,7 @@ static int vm_resolve_fragments(VM *vm, const char *entry_fragment) {
 
     free(expanded);
     free(work);
+    free(orig_of);
     return NML_OK;
 }
 #endif /* NML_NO_M2M */
@@ -2644,8 +3273,29 @@ static const char* opcode_name(Opcode op) {
 #define CHECK_EXT(flag, name) do { if (!(vm->extensions & flag)) \
     VM_ERROR(vm, NML_ERR_EXTENSION, "Extension %s not enabled", name); } while(0)
 
-#define REG(r) vm->regs[(r)]
-#define RVALID(r) vm->reg_valid[(r)]
+/* Any index outside 0..NML_MAX_REGISTERS-1 is folded onto the discard slot.
+ * Optional operands legitimately carry the -1 "no register" sentinel (SPLT hi,
+ * TNET legacy mode, RMSNORM eps, BN gamma), and those call sites test for >= 0
+ * before use — the fold exists so that a slip anywhere else is contained rather
+ * than indexing in front of the register file.
+ * Indexing (not a ternary over lvalues) so that &REG(x) stays valid C. */
+#define REG_IDX(r) (((unsigned)(r) < (unsigned)NML_MAX_REGISTERS) ? (unsigned)(r) : (unsigned)NML_MAX_REGISTERS)
+#define REG(r) vm->regs[REG_IDX(r)]
+#define RVALID(r) vm->reg_valid[REG_IDX(r)]
+
+/* Reading a register that was never written leaves a NULL data pointer, which
+ * the tensor accessors dereference unchecked (they are hot-path inlines with no
+ * room for a test). Ops that consume source registers gate on these first so an
+ * uninitialised read is a clean NML_ERR_UNINIT instead of a segfault. */
+#define NEED_SRC(op_name, r) do { \
+    if (!RVALID(r)) { \
+        char _rn[8]; format_register(_rn, sizeof(_rn), (r)); \
+        VM_ERROR(vm, NML_ERR_UNINIT, "%s: source register %s is uninitialised at PC=%d", \
+                 (op_name), _rn, vm->pc); \
+    } \
+} while (0)
+#define NEED_SRC1(op_name) NEED_SRC((op_name), ins->reg[1])
+#define NEED_SRC2(op_name) do { NEED_SRC1(op_name); NEED_SRC((op_name), ins->reg[2]); } while (0)
 
 static int vm_execute(VM *vm) {
     vm->pc = 0; vm->halted = 0; vm->cycles = 0;
@@ -2694,15 +3344,15 @@ static int vm_execute(VM *vm) {
                     }
                 }
                 break;
-            case OP_MADD: tensor_add(&REG(ins->reg[0]),&REG(ins->reg[1]),&REG(ins->reg[2])); RVALID(ins->reg[0])=1; break;
-            case OP_MSUB: tensor_sub(&REG(ins->reg[0]),&REG(ins->reg[1]),&REG(ins->reg[2])); RVALID(ins->reg[0])=1; break;
-            case OP_EMUL: tensor_emul(&REG(ins->reg[0]),&REG(ins->reg[1]),&REG(ins->reg[2])); RVALID(ins->reg[0])=1; break;
-            case OP_SDOT: { double d=tensor_dot(&REG(ins->reg[1]),&REG(ins->reg[2])); int s[]={1}; tensor_init(&REG(ins->reg[0]),1,s); tensor_setd(&REG(ins->reg[0]),0,d); RVALID(ins->reg[0])=1; break; }
-            case OP_SCLR: tensor_scale(&REG(ins->reg[0]),&REG(ins->reg[1]),ins->imm); RVALID(ins->reg[0])=1; break;
-            case OP_SADD: { double s=ins->int_params[0]?tensor_getd(&REG(ins->reg[2]),0):ins->imm; tensor_scale_add(&REG(ins->reg[0]),&REG(ins->reg[1]),s); RVALID(ins->reg[0])=1; break; }
-            case OP_SSUB: { double s=ins->int_params[0]?tensor_getd(&REG(ins->reg[2]),0):ins->imm; tensor_scale_sub(&REG(ins->reg[0]),&REG(ins->reg[1]),s); RVALID(ins->reg[0])=1; break; }
-            case OP_SDIV: rc=tensor_scale_div(&REG(ins->reg[0]),&REG(ins->reg[1]),ins->imm); if(rc) VM_ERROR(vm,rc,"SDIV division by zero at PC=%d",vm->pc); RVALID(ins->reg[0])=1; break;
-            case OP_EDIV: rc=tensor_ediv(&REG(ins->reg[0]),&REG(ins->reg[1]),&REG(ins->reg[2])); if(rc) VM_ERROR(vm,rc,"EDIV division by zero at PC=%d",vm->pc); RVALID(ins->reg[0])=1; break;
+            case OP_MADD: NEED_SRC2("MADD"); tensor_add(&REG(ins->reg[0]),&REG(ins->reg[1]),&REG(ins->reg[2])); RVALID(ins->reg[0])=1; break;
+            case OP_MSUB: NEED_SRC2("MSUB"); tensor_sub(&REG(ins->reg[0]),&REG(ins->reg[1]),&REG(ins->reg[2])); RVALID(ins->reg[0])=1; break;
+            case OP_EMUL: NEED_SRC2("EMUL"); tensor_emul(&REG(ins->reg[0]),&REG(ins->reg[1]),&REG(ins->reg[2])); RVALID(ins->reg[0])=1; break;
+            case OP_SDOT: { NEED_SRC2("SDOT"); double d=tensor_dot(&REG(ins->reg[1]),&REG(ins->reg[2])); int s[]={1}; tensor_init(&REG(ins->reg[0]),1,s); tensor_setd(&REG(ins->reg[0]),0,d); RVALID(ins->reg[0])=1; break; }
+            case OP_SCLR: NEED_SRC1("SCLR"); tensor_scale(&REG(ins->reg[0]),&REG(ins->reg[1]),ins->imm); RVALID(ins->reg[0])=1; break;
+            case OP_SADD: { NEED_SRC1("SADD"); if (ins->int_params[0]) NEED_SRC("SADD", ins->reg[2]); double s=ins->int_params[0]?tensor_getd(&REG(ins->reg[2]),0):ins->imm; tensor_scale_add(&REG(ins->reg[0]),&REG(ins->reg[1]),s); RVALID(ins->reg[0])=1; break; }
+            case OP_SSUB: { NEED_SRC1("SSUB"); if (ins->int_params[0]) NEED_SRC("SSUB", ins->reg[2]); double s=ins->int_params[0]?tensor_getd(&REG(ins->reg[2]),0):ins->imm; tensor_scale_sub(&REG(ins->reg[0]),&REG(ins->reg[1]),s); RVALID(ins->reg[0])=1; break; }
+            case OP_SDIV: NEED_SRC1("SDIV"); rc=tensor_scale_div(&REG(ins->reg[0]),&REG(ins->reg[1]),ins->imm); if(rc) VM_ERROR(vm,rc,"SDIV division by zero at PC=%d",vm->pc); RVALID(ins->reg[0])=1; break;
+            case OP_EDIV: NEED_SRC2("EDIV"); rc=tensor_ediv(&REG(ins->reg[0]),&REG(ins->reg[1]),&REG(ins->reg[2])); if(rc) VM_ERROR(vm,rc,"EDIV division by zero at PC=%d",vm->pc); RVALID(ins->reg[0])=1; break;
             case OP_RELU: tensor_relu(&REG(ins->reg[0]),&REG(ins->reg[1])); RVALID(ins->reg[0])=1; break;
             case OP_SIGM: tensor_sigmoid(&REG(ins->reg[0]),&REG(ins->reg[1])); RVALID(ins->reg[0])=1; break;
             case OP_TANH: tensor_tanh_act(&REG(ins->reg[0]),&REG(ins->reg[1])); RVALID(ins->reg[0])=1; break;
@@ -2722,6 +3372,7 @@ static int vm_execute(VM *vm) {
                 RVALID(ins->reg[0])=1; break;
             }
             case OP_ST: {
+                NEED_SRC("ST", ins->reg[0]);   /* storing an unwritten register wrote an empty tensor silently */
                 MemorySlot *sl = vm_memory(vm, ins->addr);
                 if (!sl) VM_ERROR(vm, NML_ERR_MEMORY, "Out of memory slots storing @%s at PC=%d", ins->addr, vm->pc);
                 tensor_copy(&sl->tensor, &REG(ins->reg[0])); sl->used=1; break;
@@ -2886,6 +3537,7 @@ static int vm_execute(VM *vm) {
             case OP_NORM: CHECK_EXT(EXT_TRANSFORMER,"NML-T"); tensor_layernorm(&REG(ins->reg[0]),&REG(ins->reg[1]),ins->reg[2]>=0?&REG(ins->reg[2]):NULL,ins->int_params[0]>=0?&REG(ins->int_params[0]):NULL); RVALID(ins->reg[0])=1; break;
             case OP_EMBD: CHECK_EXT(EXT_TRANSFORMER,"NML-T"); tensor_embedding(&REG(ins->reg[0]),&REG(ins->reg[1]),&REG(ins->reg[2])); RVALID(ins->reg[0])=1; break;
             case OP_GELU: CHECK_EXT(EXT_TRANSFORMER,"NML-T"); tensor_gelu(&REG(ins->reg[0]),&REG(ins->reg[1])); RVALID(ins->reg[0])=1; break;
+            case OP_RMSNORM: CHECK_EXT(EXT_TRANSFORMER,"NML-T"); tensor_rmsnorm(&REG(ins->reg[0]), &REG(ins->reg[1]), ins->reg[2]>=0?&REG(ins->reg[2]):NULL, ins->imm); RVALID(ins->reg[0])=1; break;
 #endif
             /* ═══ NML-R Reduction ═══ */
 #ifdef NML_EXT_REDUCTION
@@ -2893,6 +3545,26 @@ static int vm_execute(VM *vm) {
             case OP_WHER: CHECK_EXT(EXT_REDUCTION,"NML-R"); tensor_where(&REG(ins->reg[0]),&REG(ins->reg[1]),&REG(ins->reg[2]),&REG(ins->int_params[0])); RVALID(ins->reg[0])=1; break;
             case OP_CLMP: CHECK_EXT(EXT_REDUCTION,"NML-R"); tensor_clamp(&REG(ins->reg[0]),&REG(ins->reg[1]),ins->imm,ins->imm2); RVALID(ins->reg[0])=1; break;
             case OP_CMPR: CHECK_EXT(EXT_REDUCTION,"NML-R"); tensor_compare(&REG(ins->reg[0]),&REG(ins->reg[1]),ins->imm,ins->int_params[0]); RVALID(ins->reg[0])=1; break;
+            case OP_RSQRT: CHECK_EXT(EXT_REDUCTION,"NML-R"); tensor_rsqrt(&REG(ins->reg[0]),&REG(ins->reg[1])); RVALID(ins->reg[0])=1; break;
+            case OP_RCP:   CHECK_EXT(EXT_REDUCTION,"NML-R"); tensor_rcp(&REG(ins->reg[0]),&REG(ins->reg[1])); RVALID(ins->reg[0])=1; break;
+            case OP_POWS:  CHECK_EXT(EXT_REDUCTION,"NML-R"); tensor_pows(&REG(ins->reg[0]),&REG(ins->reg[1]),ins->imm); RVALID(ins->reg[0])=1; break;
+            case OP_POWR:  CHECK_EXT(EXT_REDUCTION,"NML-R"); tensor_powr(&REG(ins->reg[0]),&REG(ins->reg[1]),&REG(ins->reg[2])); RVALID(ins->reg[0])=1; break;
+            case OP_ARGMAX: CHECK_EXT(EXT_REDUCTION,"NML-R"); tensor_argreduce(&REG(ins->reg[0]),&REG(ins->reg[1]),ins->int_params[0],0); RVALID(ins->reg[0])=1; break;
+            case OP_ARGMIN: CHECK_EXT(EXT_REDUCTION,"NML-R"); tensor_argreduce(&REG(ins->reg[0]),&REG(ins->reg[1]),ins->int_params[0],1); RVALID(ins->reg[0])=1; break;
+            case OP_RAND: {
+                CHECK_EXT(EXT_REDUCTION,"NML-R");
+                if (!RVALID(ins->reg[0]))
+                    VM_ERROR(vm, NML_ERR_OPCODE, "RAND: Rd R%d is empty (allocate with ALLC first)", ins->reg[0]);
+                tensor_rand(&REG(ins->reg[0]), ins->imm, ins->imm2);
+                break;
+            }
+            case OP_RANDN: {
+                CHECK_EXT(EXT_REDUCTION,"NML-R");
+                if (!RVALID(ins->reg[0]))
+                    VM_ERROR(vm, NML_ERR_OPCODE, "RANDN: Rd R%d is empty (allocate with ALLC first)", ins->reg[0]);
+                tensor_randn(&REG(ins->reg[0]), ins->imm, ins->imm2);
+                break;
+            }
 #endif
             /* ═══ NML-S Signal ═══ */
 #ifdef NML_EXT_SIGNAL
@@ -2913,6 +3585,13 @@ static int vm_execute(VM *vm) {
 #ifdef NML_CRYPTO
             if (!vm->signed_program)
                 VM_ERROR(vm, NML_ERR_TRAP, "VRFY failed: program is not signed");
+#else
+            /* Fail closed. Previously this fell through to success in every
+             * build without NML_CRYPTO, so VRFY reported "verified" for
+             * programs that carried no signature at all. */
+            VM_ERROR(vm, NML_ERR_EXTENSION,
+                     "VRFY: this runtime was built without signature support "
+                     "(rebuild with -DNML_CRYPTO) at PC=%d", vm->pc);
 #endif
             break;
         
@@ -2963,6 +3642,10 @@ static int vm_execute(VM *vm) {
                 double m = tensor_getd(rs, 0);
                 for (int i = 1; i < rs->size; i++) { double v = tensor_getd(rs, i); if (v > m) m = v; }
                 tensor_setd(rd, 0, m);
+            } else {
+                VM_ERROR(vm, NML_ERR_OPCODE,
+                         "VOTE: unknown strategy %d at PC=%d "
+                         "(0=median, 1=mean, 2=quorum, 3=min, 4=max)", strategy, vm->pc);
             }
             RVALID(ins->reg[0])=1;
             break;
@@ -3005,8 +3688,12 @@ static int vm_execute(VM *vm) {
                 tensor_setd(rd, 0, denom > 1e-12 ? 1.0 - dot/denom : 1.0);
             } else if (metric == 1) { /* euclidean */
                 tensor_setd(rd, 0, sqrt(diff_sq));
-            } else { /* dot product */
+            } else if (metric == 2) { /* dot product */
                 tensor_setd(rd, 0, dot);
+            } else {
+                VM_ERROR(vm, NML_ERR_OPCODE,
+                         "DIST: unknown metric %d at PC=%d (0=cosine, 1=euclidean, 2=dot)",
+                         metric, vm->pc);
             }
             RVALID(ins->reg[0])=1;
             break;
@@ -3245,13 +3932,15 @@ static int vm_execute(VM *vm) {
             }
             RVALID(ins->reg[0]) = 1;
 
-            /* If weights register provided, propagate gradient through weights^T */
-            if (ins->int_params[0] >= 0 && ins->int_params[0] < NML_MAX_REGISTERS
-                && RVALID(ins->int_params[0])) {
-                /* Future: propagate gradient through weights^T for hidden layers */
-                /* For 1->N->1 architectures, manual TRNS+MMUL in NML suffices */
-                (void)ins->int_params[0];
-            }
+            /* The optional 4th operand was accepted and then silently dropped,
+             * so programs that passed weights got an output-layer gradient
+             * while believing it had been chained through W^T. Reject it until
+             * the propagation is actually implemented; for hidden layers use an
+             * explicit TRNS + MMUL, or MMULBK. */
+            if (ins->int_params[0] >= 0 && ins->int_params[0] < NML_MAX_REGISTERS)
+                VM_ERROR(vm, NML_ERR_OPCODE,
+                         "BKWD: the optional weights operand is not implemented at PC=%d "
+                         "(chain through W^T with TRNS+MMUL, or use MMULBK)", vm->pc);
             break;
         }
         case OP_TNET: {
@@ -3522,6 +4211,44 @@ static int vm_execute(VM *vm) {
                 tensor_setd(&REG(ins->reg[0]), i,
                     tensor_getd(input, i) > 0 ? tensor_getd(grad, i) : 0.0);
             RVALID(ins->reg[0]) = 1;
+            break;
+        }
+
+        case OP_LRELU: {
+            tensor_lrelu(&REG(ins->reg[0]), &REG(ins->reg[1]), ins->imm);
+            RVALID(ins->reg[0]) = 1;
+            break;
+        }
+
+        case OP_LRELUBK: {
+            tensor_lrelu_bk(&REG(ins->reg[0]), &REG(ins->reg[1]), &REG(ins->reg[2]), ins->imm);
+            RVALID(ins->reg[0]) = 1;
+            break;
+        }
+
+        case OP_GCLIP: {
+            if (!RVALID(ins->reg[0]))
+                VM_ERROR(vm, NML_ERR_OPCODE, "GCLIP: Rd R%d is empty", ins->reg[0]);
+            tensor_gclip(&REG(ins->reg[0]), ins->imm);
+            break;
+        }
+
+        case OP_RMSNORMBK: {
+            tensor_rmsnorm_bk(&REG(ins->reg[0]), &REG(ins->reg[1]), &REG(ins->reg[2]), ins->imm);
+            RVALID(ins->reg[0]) = 1;
+            break;
+        }
+
+        case OP_RMSNORMBKG: {
+            tensor_rmsnorm_bk_g(
+                &REG(ins->reg[0]),                /* dx out */
+                &REG(ins->reg[1]),                /* dγ out */
+                &REG(ins->reg[2]),                /* grad in */
+                &REG(ins->int_params[0]),         /* input in */
+                &REG(ins->int_params[1]),         /* γ in */
+                ins->imm);
+            RVALID(ins->reg[0]) = 1;
+            RVALID(ins->reg[1]) = 1;
             break;
         }
 
@@ -4798,8 +5525,11 @@ static int count_unique_ops(const char *ext_filter) {
     return n;
 }
 
+#define NML_MAX_PROGRAM_FILES 16
+
 int main(int argc, char **argv) {
-    const char *program_path = NULL;
+    const char *program_paths[NML_MAX_PROGRAM_FILES];
+    int program_count = 0;
     const char *data_path = NULL;
     const char *output_path = NULL;
     int trace = 0;
@@ -4840,10 +5570,28 @@ int main(int argc, char **argv) {
         } else if (strcmp(argv[i], "--patch") == 0 && i + 1 < argc) {
             patch_path = argv[++i];
 #endif
-        } else if (!program_path) {
-            program_path = argv[i];
-        } else if (!data_path) {
-            data_path = argv[i];
+        } else {
+            /* Positional arg: distinguish data file (`.nml.data`) from
+             * program file (anything else, typically `.nml`). Multiple
+             * program files are concatenated in argv order at load time —
+             * the FIRST is treated as the "main" file (entry point and
+             * the path printed in messages). */
+            size_t alen = strlen(argv[i]);
+            int is_data = (alen >= 9 && strcmp(argv[i] + alen - 9, ".nml.data") == 0);
+            if (is_data) {
+                if (data_path) {
+                    fprintf(stderr, "ERROR: multiple data files not supported (got '%s' and '%s')\n",
+                            data_path, argv[i]);
+                    return 1;
+                }
+                data_path = argv[i];
+            } else {
+                if (program_count >= NML_MAX_PROGRAM_FILES) {
+                    fprintf(stderr, "ERROR: too many program files (max %d)\n", NML_MAX_PROGRAM_FILES);
+                    return 1;
+                }
+                program_paths[program_count++] = argv[i];
+            }
         }
     }
 
@@ -4861,9 +5609,10 @@ int main(int argc, char **argv) {
     }
 #endif
 
-    if (!program_path) {
+    if (program_count == 0) {
         printf("NML — Neural Machine Language v%d.%d\n", NML_VERSION_MAJOR, NML_VERSION_MINOR);
-        printf("Usage: nml <program.nml> [data.nml.data] [--trace] [--max-cycles N] [--describe] [--fragment NAME] [--output FILE]\n");
+        printf("Usage: nml <program.nml> [extra.nml ...] [data.nml.data] [--trace] [--max-cycles N] [--describe] [--fragment NAME] [--output FILE]\n");
+        printf("       Multiple .nml files are concatenated in argv order (first is the entry point).\n");
 #ifdef NML_CRYPTO
         printf("       nml --sign <program.nml> --key <hex> [--agent <name>]    Sign a program\n");
 #endif
@@ -4961,8 +5710,34 @@ int main(int argc, char **argv) {
         printf("[NML] Loaded %d memory slots\n", n);
     }
 
-    char *source = read_file(program_path);
-    if (!source) { vm_cleanup(vm); free(vm); return 1; }
+    /* Read all program files and concatenate into one source buffer.
+     * A newline is inserted between files so the last line of file N
+     * cannot accidentally fuse with the first line of file N+1. */
+    const char *program_path = program_paths[0]; /* alias for downstream messages */
+    char *source = NULL;
+    {
+        char *parts[NML_MAX_PROGRAM_FILES] = {0};
+        size_t total_len = 0;
+        for (int i = 0; i < program_count; i++) {
+            parts[i] = read_file(program_paths[i]);
+            if (!parts[i]) {
+                for (int j = 0; j < i; j++) free(parts[j]);
+                vm_cleanup(vm); free(vm); return 1;
+            }
+            total_len += strlen(parts[i]) + 1; /* +1 for separator '\n' */
+        }
+        source = (char *)malloc(total_len + 1);
+        if (!source) {
+            for (int i = 0; i < program_count; i++) free(parts[i]);
+            vm_cleanup(vm); free(vm); return 1;
+        }
+        source[0] = '\0';
+        for (int i = 0; i < program_count; i++) {
+            strcat(source, parts[i]);
+            strcat(source, "\n");
+            free(parts[i]);
+        }
+    }
 
 #ifdef NML_CRYPTO
     /* --patch mode: apply differential patch and write to stdout */
@@ -5014,7 +5789,13 @@ int main(int argc, char **argv) {
     }
 #endif
 
-    printf("[NML] Assembling %s\n", program_path);
+    if (program_count == 1) {
+        printf("[NML] Assembling %s\n", program_path);
+    } else {
+        printf("[NML] Assembling %d files (entry: %s):", program_count, program_path);
+        for (int i = 1; i < program_count; i++) printf(" + %s", program_paths[i]);
+        printf("\n");
+    }
     int ninstr = vm_assemble(vm, source);
     free(source);
     if (ninstr < 0) { fprintf(stderr, "ERROR: Assembly failed (code %d)\n", ninstr); vm_cleanup(vm); free(vm); return 1; }
@@ -5197,7 +5978,7 @@ int main(int argc, char **argv) {
 
     printf("\n=== REGISTERS ===\n");
     for (int i = 0; i < NML_MAX_REGISTERS; i++)
-        if (vm->reg_valid[i]) { char n[8]; snprintf(n, sizeof(n), "R%X", i); tensor_print(&vm->regs[i], n); }
+        if (vm->reg_valid[i]) { char n[8]; format_register(n, sizeof(n), i); tensor_print(&vm->regs[i], n); }
 
     printf("\n=== MEMORY ===\n");
     for (int i = 0; i < vm->mem_count; i++)

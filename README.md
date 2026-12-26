@@ -1,6 +1,6 @@
 # NML — Neural Machine Language
 
-A minimal, deterministic machine language designed for AI workloads. 89 opcodes across 8 extensions. ~5,000 lines of C. Zero ambiguity. NML compiles to an 83 KB binary with no dependencies beyond libc and libm, supports neural network inference and training, 4D vision ops with NCHW layout, GPU acceleration (CUDA, SYCL, Metal, Hailo), ONNX model import, a clean C library API, and a Python binding — making it deployable on everything from microcontrollers to GPU servers.
+A minimal, deterministic machine language designed for AI workloads. 103 opcodes across 8 extensions. ~5,000 lines of C. Zero ambiguity. NML compiles to an 83 KB binary with no dependencies beyond libc and libm, supports neural network inference and training, 4D vision ops with NCHW layout, GPU acceleration (CUDA, SYCL, Metal, Hailo), ONNX model import, a clean C library API, and a Python binding — making it deployable on everything from microcontrollers to GPU servers.
 
 NML supports neural network inference, decision tree execution, transformer attention, signal processing, and general-purpose computation within a single instruction set and runtime — compiled to an 83 KB binary.
 
@@ -8,7 +8,7 @@ NML supports neural network inference, decision tree execution, transformer atte
 
 | Property | NML | Python/PyTorch |
 |----------|-----|---------------|
-| Vocabulary | 89 opcodes | 50,000+ tokens |
+| Vocabulary | 103 opcodes | 50,000+ tokens |
 | Grammar rules | ~10 | 100+ |
 | Syntactic ambiguity | Zero | High |
 | Ways to express same op | 1 | 5-10+ |
@@ -602,7 +602,7 @@ docs/                Full specification, architecture documents, usage guide
 
 | Target | Description |
 |--------|-------------|
-| `make nml` | Standard build (89 opcodes, portable C) |
+| `make nml` | Standard build (103 opcodes, portable C) |
 | `make nml-fast` | BLAS acceleration (OpenBLAS on Linux, Accelerate on macOS) |
 | `make nml-cuda` | NVIDIA CUDA + cuBLAS GPU backend |
 | `make nml-sycl` | Intel SYCL GPU backend (requires `icpx` / Intel oneAPI) |
@@ -844,3 +844,4 @@ NML is intentionally constrained — these limits are design choices for determi
 | v0.9.0 | 85 | Config-driven training (TRAIN, INFER, WDECAY, TLOG) — separates training config from network architecture, enables forward-only inference |
 | v0.10.0 | 89 | Broadcasting (MADD/MSUB/EMUL/EDIV); 4D NCHW vision ops; cross-entropy loss (`LOSS #2`); CUDA + SYCL GPU kernels (CONV/ATTN/GELU/SOFTMAX/LAYERNORM) with elementwise fusion; N-layer TNET (`TNET R_config #epochs`); BN (batch normalization) + DROP (inverted dropout) opcodes; WDECAY (AdamW L2); ONNX import transpiler (28 op types); C library API (`nml_api.h`); Python ctypes binding |
 | v0.10.1 | 89 | TRAIN/INFER activation codes extended: `3`=linear (identity), `4`=softmax (last layer only); TRAIN config tensor 7th element `loss_type` (0=MSE default, 2=CE — CE requires softmax head, fused `(a−y)` gradient); `SOFT` CPU fallback now row-wise on 2D (matches CUDA/SYCL backends and mainstream framework convention, 1D unchanged); activation/loss compatibility validation in TRAIN |
+| v0.11.0 | 103 | **Modern training stack.** NML-R math additions (`RSQRT`, `RCP`, `POWS`, `POWR`); inference helpers (`ARGMAX`, `ARGMIN`); weight init opcodes (`RAND`, `RANDN`); leaky ReLU (`LRELU` / `LRELU_BK`); RMSNorm (`RMSNORM`) with γ-aware backward (`RMSNORM_BK`, `RMSNORM_BK_G`); gradient clipping (`GCLIP`). Assembler: code labels for `CALL`/`JUMP` (e.g. `:label` declarations + `@label` references); multi-file CLI (`nml prog.nml stdlib.nml [data.nml.data]`). Stdlib routines: `:transformer_attn` / `:transformer_ffn` (forward) + `:transformer_attn_bk` / `:transformer_ffn_bk` (backward) + `:adamw_step` (with bias correction). Spec/impl divergence fixed for backward-pass arg order (now uniformly `Rd Rgrad Rinput`). End-to-end transformer-block training validated on toy task (loss 61 → 0.0009). |

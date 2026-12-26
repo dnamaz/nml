@@ -1,0 +1,59 @@
+; 2-layer MLP — uses stdlib via multi-file CLI, no embedded routines.
+; Run: ./bin/nml programs/_xor_mlp_clean.nml programs/stdlib_routines.nml
+
+ALLC R0 #[4,2] 0.0,0.0,0.0,1.0,1.0,0.0,1.0,1.0
+ALLC R1 #[4,1] 0.0,1.0,1.0,0.0
+MOV  RK R0
+MOV  RL R1
+
+ALLC R2 #[2,4] 0.30,-0.20,0.10,-0.40,0.20,0.40,-0.30,0.10
+LEAF R3 #0.0
+ALLC R4 #[4,1] 0.50,-0.30,0.20,0.40
+LEAF R5 #0.0
+MOV  RM R2
+MOV  RN R3
+MOV  RO R4
+MOV  RP R5
+
+LOOP #3000
+  MOV  R0 RK
+  MOV  R1 RM
+  MOV  R2 RN
+  CALL @linear_forward
+  MOV  RR R8
+  RELU R8 R8
+  MOV  RQ R8
+  MOV  R0 R8
+  MOV  R1 RO
+  MOV  R2 RP
+  CALL @linear_forward
+  MOV  R0 R8
+  MOV  R1 RL
+  CALL @mse_residual
+  SCLR RG R9 #0.5
+  MOV  R0 RQ
+  MOV  R1 RO
+  CALL @linear_grad
+  MOV  R5 R8
+  MOV  R6 RA
+  RELU_BK RG R9 RR
+  MOV  R0 RK
+  MOV  R1 RM
+  CALL @linear_grad
+  WUPD RM R8 #0.1
+  WUPD RN RA #0.1
+  WUPD RO R5 #0.1
+  WUPD RP R6 #0.1
+ENDP
+
+MOV  R0 RK
+MOV  R1 RM
+MOV  R2 RN
+CALL @linear_forward
+RELU R8 R8
+MOV  R0 R8
+MOV  R1 RO
+MOV  R2 RP
+CALL @linear_forward
+ST R8 @final_pred
+HALT

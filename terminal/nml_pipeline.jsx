@@ -23,8 +23,8 @@ const CODE_BASE   = API_BASE;
 
 // System prompts loaded from serve/system_prompts.json — edit the JSON to change prompts.
 // Fallback to inline defaults if JSON fails to load.
-const THINK_SYSTEM = systemPromptsData?.think?.prompt || `You are an NML v0.10.0 (Neural Machine Language) architecture planner.
-NML is an 89-opcode tensor register machine with 32 registers (R0-RV).
+const THINK_SYSTEM = systemPromptsData?.think?.prompt || `You are an NML v0.11.0 (Neural Machine Language) architecture planner.
+NML is a 103-opcode tensor register machine with 32 registers (R0-RV).
 Translate the user's request into the SIMPLEST possible NML program. Do not add features, layers, or complexity beyond what was asked.
 
 CRITICAL: Match complexity to the request.
@@ -58,8 +58,14 @@ Opcode quick reference:
   SADD/SSUB/SDIV/SCLR: scalar operations (Rd Rs #imm)
   MMUL: matrix multiply [M,K]×[K,N] (3 registers, never immediates)
   SDOT: dot product (3 registers)
-  RELU/SIGM/TANH/GELU/SOFT: activations (2 registers)
+  RELU/SIGM/TANH/GELU/SOFT/LRELU: activations (2 regs; LRELU adds [#alpha], default 0.01)
   CLMP: clamp (Rd Rs #min #max)
+  RSQRT/RCP: 1/sqrt(x) and 1/x element-wise (2 regs)
+  POWS Rd Rs #exp | POWR Rd Rs Rexp: power (immediate or register exponent)
+  ARGMAX/ARGMIN Rd Rs [#dim]: index of max/min (for inference predictions)
+  RAND/RANDN: in-place random fill (ALLC first, then RAND Rd #lo #hi or RANDN Rd #mean #std)
+  RMSNORM Rd Rs [Rgamma] [#eps]: modern transformer norm (no mean subtraction)
+  GCLIP Rd #max_norm: in-place L2-norm gradient clipping
   TRAIN: config-driven training (TRAIN RU [@input @labels])
   INFER: forward pass only (INFER Rd R_input) — uses RV arch + R1-R6 weights
   TLOG: set print interval (TLOG #n) before TRAIN call
@@ -107,14 +113,20 @@ Memory:    LD Rd @name | ST Rs @name | ALLC Rd [shape] val1,val2,... | MOV Rd Rs
 Arithmetic: MADD Rd Rs1 Rs2 | MSUB Rd Rs1 Rs2 | EMUL Rd Rs1 Rs2 | EDIV Rd Rs1 Rs2
             SADD Rd Rs #imm | SSUB Rd Rs #imm | SDIV Rd Rs #imm | SCLR Rd Rs #imm
 Matrix:    MMUL Rd Rs1 Rs2 | SDOT Rd Rs1 Rs2 | TRNS Rd Rs | RSHP Rd Rs #shape
-Activation: RELU Rd Rs | SIGM Rd Rs | TANH Rd Rs | GELU Rd Rs | SOFT Rd Rs
+Activation: RELU Rd Rs | SIGM Rd Rs | TANH Rd Rs | GELU Rd Rs | SOFT Rd Rs | LRELU Rd Rs [#alpha]
 Vision:    CONV Rd Rs Rkernel #stride #pad | POOL Rd Rs #size #stride | UPSC Rd Rs #factor | PADZ Rd Rs #amount
 Transformer: ATTN Rd Rq Rk Rv | NORM Rd Rs Rgamma Rbeta | EMBD Rd Rtable Rindex
+             RMSNORM Rd Rs [Rgamma] [#eps]   (no mean subtraction; modern alternative to LayerNorm)
 Reduction: RDUC Rd Rs #dim #mode | CLMP Rd Rs #min #max | WHER Rd Rcond Rs1 Rs2 | CMPR Rd Rs #op #thresh
+           RSQRT Rd Rs | RCP Rd Rs | POWS Rd Rs #exp | POWR Rd Rs Rexp
+           ARGMAX Rd Rs [#dim] | ARGMIN Rd Rs [#dim] | RAND Rd [#lo] [#hi] | RANDN Rd [#mean] [#std]
 Training:  TRAIN RU [@data @labels] | INFER Rd R_input | TLOG #n | LOSS Rd Rpred Rlabel #type | BKWD Rgrad Ract Rloss
-           WUPD Rw Rgrad Rlr | BN Rd Rs Rgamma Rbeta | DROP Rd Rs #rate | WDECAY Rd #lambda
-Backward:  RELUBK/SIGMBK/TANHBK/GELUBK/SOFTBK Rd Rgrad Rin (3 ops)
-           MMULBK Rd_di Rd_dw Rgrad Rin Rw | CONVBK Rd_di Rd_dk Rgrad Rin Rk (5 ops)
+           WUPD Rw Rgrad Rlr | BN Rd Rs Rgamma Rbeta | DROP Rd Rs #rate | WDECAY Rd #lambda | GCLIP Rd #max_norm
+Backward:  RELU_BK/SIGM_BK/TANH_BK/GELU_BK/SOFT_BK Rd Rgrad Rin (3 ops; SOFT_BK uses target not input)
+           LRELU_BK Rd Rgrad Rin [#alpha]
+           MMUL_BK Rd_di Rd_dw Rgrad Rin Rw | CONV_BK Rd_di Rd_dk Rgrad Rin Rk (5 ops)
+           ATTN_BK Rd_dq Rgrad Rq Rk [Rv] (writes dQ/dK/dV to Rd_dq, Rd_dq+1, Rd_dq+2)
+           RMSNORM_BK Rd Rgrad Rin [#eps] | RMSNORM_BK_G Rd_dx Rd_dgamma Rgrad Rin Rgamma [#eps]
 Control:   HALT | JUMP #off | JMPT #off | JMPF #off | LOOP Rs|#n | ENDP | CALL #off | RET
 General:   SYS Rd #code | FILL Rd #rows #cols #val | CMP Rs1 Rs2 | CMPI Rd Rs #imm
 Signal:    FFT Rd Rs Rtwiddle | FILT Rd Rs Rkernel
@@ -167,6 +179,7 @@ const NML_VERSIONS = [
   { ver: "v0.8",   total: 85, opcodes: "SADD SSUB TACC", note: "Scalar add/sub, tree accumulate" },
   { ver: "v0.9",   total: 85, opcodes: "TLOG TRAIN INFER WDECAY", note: "Config-driven training, AdamW, forward-only inference" },
   { ver: "v0.10",  total: 89, opcodes: "BN DROP", note: "Batch normalization, inverted dropout. TNET/TNDEEP now redirect to TRAIN internally" },
+  { ver: "v0.11",  total: 103, opcodes: "RSQRT RCP POWS POWR ARGMAX ARGMIN RAND RANDN LRELU LRELU_BK GCLIP RMSNORM RMSNORM_BK RMSNORM_BK_G", note: "Modern training stack: random init, leaky ReLU, RMSNorm, gradient clipping. Plus code labels for CALL/JUMP and multi-file CLI" },
 ];
 
 function highlightNML(text) {
@@ -1206,7 +1219,7 @@ export default function NMLPipeline() {
         }}>
           <div style={{ flex: 1 }}>
             <div style={{ fontSize: 15, fontWeight: 700, color: "#e6edf3" }}>NML Pipeline</div>
-            <div style={{ fontSize: 11, color: "#8b949e" }}>Advise → Think → Code → Execute &nbsp;·&nbsp; 89 opcodes &nbsp;·&nbsp; v0.10.0</div>
+            <div style={{ fontSize: 11, color: "#8b949e" }}>Advise → Think → Code → Execute &nbsp;·&nbsp; 103 opcodes &nbsp;·&nbsp; v0.11.0</div>
           </div>
           <button onClick={() => {
             setEditedPrompt(systemPromptsData?.advisor?.prompt || "(advisor prompt loaded server-side)");

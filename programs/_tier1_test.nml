@@ -1,0 +1,68 @@
+; ═══════════════════════════════════════════════════════════════════════
+; Tier 1 opcodes smoke test:
+;   ARGMAX, ARGMIN, RAND, RANDN, GCLIP, RMSNORM, RMSNORM_BK
+; ═══════════════════════════════════════════════════════════════════════
+
+; ── ARGMAX / ARGMIN ────────────────────────────────────────────────
+; x = [3.0, 7.0, 1.0, 9.0, 4.0]   →  argmax = 3, argmin = 2
+ALLC R0 #[5] 3.0,7.0,1.0,9.0,4.0
+ARGMAX R1 R0
+ARGMIN R2 R0
+ST R1 @argmax_flat       ; expect 3
+ST R2 @argmin_flat       ; expect 2
+
+; 2D: shape [2,3]
+;   [[1, 5, 2],
+;    [9, 0, 7]]
+; argmax dim=0 (per column) → [1, 0, 1]
+; argmax dim=1 (per row)    → [[1], [0]]
+ALLC R3 #[2,3] 1.0,5.0,2.0,9.0,0.0,7.0
+ARGMAX R4 R3 #0
+ARGMAX R5 R3 #1
+ST R4 @argmax_dim0       ; expect [1,0,1]
+ST R5 @argmax_dim1       ; expect [[1],[0]]
+
+; ── RAND ──────────────────────────────────────────────────────────
+; Fill an existing tensor with uniform [-0.1, 0.1).
+; Just check it produces values in range, not specific values.
+ALLC R6 #[8] 0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0
+RAND  R6 #-0.1 #0.1
+ST R6 @rand_uniform
+
+; ── RANDN ─────────────────────────────────────────────────────────
+ALLC R7 #[16] 0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0
+RANDN R7 #0.0 #1.0
+ST R7 @rand_normal
+
+; ── GCLIP ─────────────────────────────────────────────────────────
+; g = [3.0, 4.0]  →  ||g|| = 5.0
+; Clip to max_norm=2.0  →  scale = 0.4  →  g = [1.2, 1.6]
+ALLC R8 #[2] 3.0,4.0
+GCLIP R8 #2.0
+ST R8 @gclip_clipped     ; expect [1.2, 1.6]
+
+; g2 = [0.6, 0.8]  →  ||g2|| = 1.0  ≤  max_norm=2.0  → unchanged
+ALLC R9 #[2] 0.6,0.8
+GCLIP R9 #2.0
+ST R9 @gclip_unchanged   ; expect [0.6, 0.8]
+
+; ── RMSNORM ───────────────────────────────────────────────────────
+; x = [1, 2, 3, 4]   →  mean(x²) = (1+4+9+16)/4 = 7.5
+; rms = sqrt(7.5 + 1e-6) ≈ 2.7386
+; y = x / rms ≈ [0.3651, 0.7303, 1.0954, 1.4606]
+ALLC RA #[4] 1.0,2.0,3.0,4.0
+RMSNORM RB RA
+ST RB @rmsnorm_no_gamma  ; expect ~[0.365, 0.730, 1.095, 1.461]
+
+; with gamma = [2, 2, 2, 2]
+ALLC RC #[4] 2.0,2.0,2.0,2.0
+RMSNORM RD RA RC
+ST RD @rmsnorm_with_gamma ; expect ~[0.730, 1.461, 2.191, 2.921]
+
+; ── RMSNORM_BK ────────────────────────────────────────────────────
+; Sanity: just run it, don't verify exact gradient values.
+ALLC RE #[4] 0.1,0.1,0.1,0.1
+RMSNORM_BK RG RE RA
+ST RG @rmsnorm_bk
+
+HALT

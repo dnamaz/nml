@@ -1,0 +1,100 @@
+; ═══════════════════════════════════════════════════════════════════════
+; Train ONE attention block — proves gradient correctness by
+; running training and checking loss decreases.
+;
+; Run with:
+;   ./bin/nml programs/_attn_train_test.nml programs/transformer_stdlib.nml
+;
+; Task: learn the sign-flip y = -x.
+;   Optimal: Wq, Wk irrelevant; Wv = something making attention ≈ x;
+;            Wo such that Wo @ attn ≈ -2x  (so x + Wo*attn = -x).
+;
+; This is non-trivial: attention has to learn a useful pattern
+; AND output projection has to scale/flip it correctly. If gradients
+; are wrong (sign-flipped, mis-shaped), loss will diverge or stagnate.
+; ═══════════════════════════════════════════════════════════════════════
+
+; Tiny dimensions
+; N=4 (seq), D=4 (embed)
+
+; Init weights with RANDN
+ALLC R0 #[4,4]
+RANDN R0 #0.0 #0.3
+MOV   RK R0                    ; Wq
+
+ALLC R0 #[4,4]
+RANDN R0 #0.0 #0.3
+MOV   RL R0                    ; Wk
+
+ALLC R0 #[4,4]
+RANDN R0 #0.0 #0.3
+MOV   RM R0                    ; Wv
+
+ALLC R0 #[4,4]
+RANDN R0 #0.0 #0.3
+MOV   RN R0                    ; Wo
+
+ALLC R0 #[4]
+SADD  R0 R0 #1.0
+MOV   RO R0                    ; γ = ones
+
+; Fixed random input + target = -input
+ALLC R0 #[4,4]
+RANDN R0 #0.0 #1.0
+MOV   RT R0                    ; persist x in RT
+ST    R0 @x_train
+
+SCLR  R1 R0 #-1.0              ; target = -x
+MOV   RU R1                    ; persist target in RU
+
+; ── Initial loss ──
+MOV   R0 RT
+CALL  @transformer_attn        ; R8 = forward output
+MSUB  R1 R8 RU                 ; residual = pred - target
+EMUL  R1 R1 R1                 ; squared
+RDUC  R2 R1 #0
+ST    R2 @loss_initial
+
+; ── Training: 200 steps, lr=0.05 ──
+LOOP #200
+  MOV   R0 RT
+  CALL  @transformer_attn      ; R8 = pred
+
+  ; Loss gradient: dpred = (pred - target) * 2/N, N=4
+  MSUB  RG R8 RU
+  SCLR  RG RG #0.5             ; dy in RG (convention)
+
+  ; Backward
+  MOV   R0 RT                  ; restore x for backward
+  CALL  @transformer_attn_bk   ; R8 = dx, @dWq..@dWo populated
+
+  ; Load grads, clip, update each weight matrix
+  LD    R1 @dWq
+  GCLIP R1 #1.0
+  WUPD  RK R1 #0.05
+
+  LD    R1 @dWk
+  GCLIP R1 #1.0
+  WUPD  RL R1 #0.05
+
+  LD    R1 @dWv
+  GCLIP R1 #1.0
+  WUPD  RM R1 #0.05
+
+  LD    R1 @dWo
+  GCLIP R1 #1.0
+  WUPD  RN R1 #0.05
+ENDP
+
+; ── Final loss ──
+MOV   R0 RT
+CALL  @transformer_attn        ; R8 = final pred
+ST    R8 @final_pred
+
+MSUB  R1 R8 RU
+EMUL  R1 R1 R1
+RDUC  R2 R1 #0
+ST    R2 @loss_final
+
+ST    RU @target
+HALT

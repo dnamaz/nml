@@ -1,4 +1,4 @@
-# NML — Neural Machine Language Specification v0.10.0
+# NML — Neural Machine Language Specification v0.11.0
 
 ## Overview
 
@@ -30,9 +30,23 @@ NML is a minimal machine language designed for AI workloads. It supports neural 
 | RJ | LearningRate | Learning rate scalar |
 | RK–RV | Training/Hive | Training workspace and hive collective registers (12) |
 
-## Instruction Set (35 Core + 14 Extensions + 12 M2M + 5 General + 21 Training = 89 Total)
+## Instruction Set (35 Core + 18 Extensions + 12 M2M + 5 General + 25 Training = 103 Total)
 
-Note: SADD and SSUB are counted within Arithmetic (10 opcodes). Training breakdown: 4 core ops (BKWD, WUPD, LOSS, TNET) + 1 deep trainer (TNDEEP) + 10 backward passes (RELU_BK through ATTN_BK) + 4 config-driven (TLOG, TRAIN, INFER, WDECAY) + 2 normalization/regularization (BN, DROP)
+Note: SADD and SSUB are counted within Arithmetic (10 opcodes). Training breakdown: 4 core ops (BKWD, WUPD, LOSS, TNET) + 1 deep trainer (TNDEEP) + 11 backward passes (RELU_BK through ATTN_BK + LRELU_BK) + 4 config-driven (TLOG, TRAIN, INFER, WDECAY) + 2 normalization/regularization (BN, DROP) + 1 RMSNorm γ-grad backward (RMSNORM_BK_G) + 1 LeakyReLU forward + 1 gradient clipping (GCLIP). NML-R reduction extension expanded from 4 → 11 opcodes (added RSQRT, RCP, POWS, POWR, ARGMAX, ARGMIN, RAND, RANDN). NML-T transformer extension expanded from 4 → 5 opcodes (added RMSNORM).
+
+### v0.11.0 changes summary
+
+**ISA additions** (14 new opcodes, 89 → 103 total):
+- **NML-R**: `RSQRT`, `RCP`, `POWS`, `POWR`, `ARGMAX`, `ARGMIN`, `RAND`, `RANDN`
+- **NML-T**: `RMSNORM`
+- **NML-TR**: `LRELU`, `LRELU_BK`, `GCLIP`, `RMSNORM_BK`, `RMSNORM_BK_G`
+
+**Assembler additions**:
+- Code labels: `:label_name` declarations + `@label_name` references in `CALL`/`JUMP`/`JMPT`/`JMPF`. Forward and backward references both supported via two-pass resolution. Numeric `#offset` form continues to work unchanged.
+- Multi-file CLI: `nml main.nml extra.nml [...] [data.nml.data]` concatenates all `.nml` files in argv order. First file is the entry point. File classification by suffix: `*.nml.data` → data file, `*.nml` → program. Max 16 program files.
+
+**Spec/impl divergence fixes**:
+- `RELU_BK` argument order corrected in spec to match implementation (was `Rd Rs Rgrad`, actual is `Rd Rgrad Rinput`). Same fix applies to all backward-pass activation opcodes (`SIGM_BK`, `TANH_BK`, `GELU_BK`).
 
 ### Arithmetic (10 instructions)
 ```
@@ -125,21 +139,38 @@ PADZ  Rd Rs [#pad]                 — Zero-padding
 
 4D NCHW tensors accepted from v0.10.0. Prior 2D behaviour is preserved.
 
-### Extension: NML-T — Transformer (4 instructions)
+### Extension: NML-T — Transformer (5 instructions)
 ```
-ATTN  Rd Rq Rk [Rv]               — Scaled dot-product attention
-NORM  Rd Rs [Rgamma] [Rbeta]      — Layer normalization
-EMBD  Rd Rtable Rindices           — Embedding table lookup
-GELU  Rd Rs                        — GELU activation
+ATTN    Rd Rq Rk [Rv]                  — Scaled dot-product attention
+NORM    Rd Rs [Rgamma] [Rbeta]         — Layer normalization
+EMBD    Rd Rtable Rindices              — Embedding table lookup
+GELU    Rd Rs                           — GELU activation
+RMSNORM Rd Rs [Rgamma] [#eps]          — RMS normalization (LLaMA-style; γ optional, default eps=1e-6)
 ```
 
-### Extension: NML-R — Reduction (4 instructions)
+RMSNORM computes `y = (x / sqrt(mean(x²) + eps)) * γ` along the last dim. No mean subtraction (faster than LayerNorm). γ defaults to ones if omitted.
+
+### Extension: NML-R — Reduction (11 instructions)
 ```
-RDUC  Rd Rs #op [#dim]            — Reduce (0=sum, 1=mean, 2=max, 3=min)
-WHER  Rd Rcond Ra [Rb]            — Conditional select: Rd = cond ? a : b
-CLMP  Rd Rs [#lo] [#hi]           — Clamp values to [lo, hi]
-CMPR  Rd Rs [#threshold] [#op]    — Element-wise comparison → 0/1 mask
+RDUC   Rd Rs #op [#dim]            — Reduce (0=sum, 1=mean, 2=max, 3=min)
+WHER   Rd Rcond Ra [Rb]            — Conditional select: Rd = cond ? a : b
+CLMP   Rd Rs [#lo] [#hi]           — Clamp values to [lo, hi]
+CMPR   Rd Rs [#threshold] [#op]    — Element-wise comparison → 0/1 mask
+RSQRT  Rd Rs                       — Element-wise reciprocal square root: Rd[i] = 1/sqrt(Rs[i])
+RCP    Rd Rs                       — Element-wise reciprocal: Rd[i] = 1/Rs[i]
+POWS   Rd Rs #exp                  — Element-wise power, scalar exponent: Rd[i] = Rs[i]^exp
+POWR   Rd Rs Rexp                  — Element-wise power, exponent from scalar register: Rd[i] = Rs[i]^Rexp[0]
+ARGMAX Rd Rs [#dim]                — Index of max element along dim (default: flat); output dtype f64
+ARGMIN Rd Rs [#dim]                — Index of min element along dim (default: flat); output dtype f64
+RAND   Rd [#lo] [#hi]              — Fill Rd with uniform [lo, hi); defaults [0, 1). In-place; Rd must be pre-allocated
+RANDN  Rd [#mean] [#std]           — Fill Rd with normal(mean, std); defaults (0, 1). In-place; Rd must be pre-allocated
 ```
+
+ARGMAX/ARGMIN follow tensor_reduce shape rules: no `#dim` → output `[1]`; `#dim=0` on a 2D tensor → `[1, cols]`; `#dim=1` → `[rows, 1]`.
+
+RAND/RANDN use a single shared LCG (constants `1664525u`, `1013904223u`). RANDN uses Box-Muller; second sample cached. Caller must allocate the destination tensor with `ALLC` first; these opcodes fill in place.
+
+POWR exists alongside POWS specifically for cases where the exponent is a runtime value (e.g., Adam bias correction `pow(β, t)` with variable step counter `t`).
 
 ### Extension: NML-S — Signal (2 instructions)
 ```
@@ -147,35 +178,49 @@ FFT   Rd_real Rd_imag Rs           — Discrete Fourier Transform
 FILT  Rd Rs Rs_coeffs              — FIR filter (1D convolution)
 ```
 
-### Extension: NML-TR — Training (23 instructions)
+### Extension: NML-TR — Training (29 instructions)
 ```
-BKWD   Rd Rs Rtarget              — Backpropagation: compute gradient of loss w.r.t. Rs into Rd
-WUPD   Rd Rs Rgrad [Rlr]          — Weight update: Rd = Rs - lr * Rgrad (default lr from RJ)
-LOSS   Rd Rs Rtarget [#mode]      — Loss: mode 0=MSE (default), 1=MAE, 2=cross-entropy
-TNET   R_config #epochs           — N-layer MLP training; config tensor shape [L,3] rows=[in,hidden,out]
-TNDEEP R_config #epochs           — Deep N-layer training with momentum and gradient clipping
-BN     Rd Rs Rgamma Rbeta         — Batch normalization with learnable scale (γ) and shift (β)
-DROP   Rd Rs #rate                — Inverted dropout at rate; pass #0.0 at inference to disable
-WDECAY Rd #lambda                 — L2 weight decay (in-place): Rd[i] *= (1 - lambda)
+BKWD     Rd Rs Rtarget              — Backpropagation: compute gradient of loss w.r.t. Rs into Rd
+WUPD     Rd Rs Rgrad [Rlr]          — Weight update: Rd = Rs - lr * Rgrad (default lr from RJ)
+LOSS     Rd Rs Rtarget [#mode]      — Loss: mode 0=MSE (default), 1=MAE, 2=cross-entropy
+TNET     R_config #epochs           — N-layer MLP training; config tensor shape [L,3] rows=[in,hidden,out]
+TNDEEP   R_config #epochs           — Deep N-layer training with momentum and gradient clipping
+BN       Rd Rs Rgamma Rbeta         — Batch normalization with learnable scale (γ) and shift (β)
+DROP     Rd Rs #rate                — Inverted dropout at rate; pass #0.0 at inference to disable
+WDECAY   Rd #lambda                 — L2 weight decay (in-place): Rd[i] *= (1 - lambda)
+LRELU    Rd Rs [#alpha]             — Leaky ReLU forward: Rd[i] = max(alpha*Rs[i], Rs[i]); default α=0.01
+GCLIP    Rd #max_norm               — In-place L2-norm gradient clipping: scales Rd by max_norm/||Rd|| if ||Rd||>max_norm
 
-; Backward passes (use underscore-form; MMULBK aliases are accepted)
-RELU_BK  Rd Rs Rgrad              — ReLU backward
-SIGM_BK  Rd Rs Rgrad              — Sigmoid backward
-TANH_BK  Rd Rs Rgrad              — Tanh backward
-GELU_BK  Rd Rs Rgrad              — GELU backward
-SOFT_BK  Rd Rs Rtarget            — Softmax backward
-MMUL_BK  Rd_dA Rd_dB Rgrad Ra Rb  — MMUL backward (two output gradients)
-CONV_BK  Rd Rs Rgrad              — CONV backward
-POOL_BK  Rd Rs Rgrad              — POOL backward
-NORM_BK  Rd Rs Rgrad              — NORM backward
-ATTN_BK  Rd Rs Rgrad              — Attention backward
-LOSS_BK  Rd Rs Rtarget [#mode]    — Loss backward (same modes as LOSS)
+; Backward passes (use underscore-form; *BK aliases without underscore are accepted)
+RELU_BK     Rd Rgrad Rinput            — ReLU backward (impl arg order: Rd, Rgrad, Rinput)
+SIGM_BK     Rd Rgrad Rinput            — Sigmoid backward
+TANH_BK     Rd Rgrad Rinput            — Tanh backward
+GELU_BK     Rd Rgrad Rinput            — GELU backward
+SOFT_BK     Rd Rgrad Rtarget           — Softmax backward (LOSS_BK alias routes here)
+LRELU_BK    Rd Rgrad Rinput [#alpha]   — Leaky ReLU backward; α must match forward (default 0.01)
+MMUL_BK     Rd_dA Rd_dB Rgrad Ra Rb    — MMUL backward (two output gradients written to consecutive regs)
+CONV_BK     Rd Rs Rgrad                — CONV backward
+POOL_BK     Rd Rs Rgrad                — POOL backward
+NORM_BK     Rd Rgrad Rinput            — NORM backward
+ATTN_BK     Rd_dq Rgrad Rq Rk [Rv]     — Attention backward; writes dQ/dK/dV to Rd_dq, Rd_dq+1, Rd_dq+2
+LOSS_BK     Rd Rs Rtarget [#mode]      — Loss backward (alias for SOFT_BK; same modes as LOSS)
+RMSNORM_BK   Rd Rgrad Rinput [#eps]                  — RMSNorm backward (γ=1 fast path; computes dx only)
+RMSNORM_BK_G Rd_dx Rd_dgamma Rgrad Rinput Rgamma [#eps]
+                                                     — Full RMSNorm backward; writes dx and dγ; uses actual γ in dx formula
 
 ; Config-driven training
-TLOG   Rs [#interval]             — Log scalar value from Rs every N steps
-TRAIN  R_config [@data [@labels]]  — Config-driven training (default input=R0, target=R9)
-INFER  [Rd] [Rs]                  — Forward-only inference (default output=RA, input=R0)
+TLOG    Rs [#interval]             — Log scalar value from Rs every N steps
+TRAIN   R_config [@data [@labels]] — Config-driven training (default input=R0, target=R9)
+INFER   [Rd] [Rs]                  — Forward-only inference (default output=RA, input=R0)
 ```
+
+**IMPORTANT — backward-pass argument order**: The activation backward ops (`RELU_BK`, `SIGM_BK`, `TANH_BK`, `GELU_BK`, `LRELU_BK`, `NORM_BK`, `RMSNORM_BK`) take **`Rd Rgrad Rinput`** — the upstream gradient comes BEFORE the saved input. (Earlier spec versions documented these as `Rd Rs Rgrad`, but that did not match the implementation. The order is now consistent.)
+
+**`SOFT_BK`** is the exception: it takes `Rd Rgrad Rtarget` because softmax+CE backward uses the target labels (not a saved input) to compute the gradient.
+
+**`LOSS_BK`** is an alias for `SOFT_BK` — useful when the head is softmax+CE.
+
+**`ATTN_BK`** writes three consecutive gradient registers: dQ to `Rd_dq`, dK to `Rd_dq+1`, dV to `Rd_dq+2`. The register selection ensures `Rd_dq+2 < 32`. It internally recomputes attention weights from Q/K, no activation cache needed.
 
 TNET / TNDEEP config tensor shape `[L,3]` where each row is `[input_size, hidden_size, activation]`.
 Supports 1–8 layers. R0 = input, R9 = targets at call time.
@@ -191,6 +236,43 @@ SOFT is row-wise on 2D+ tensors (matches GPU backends and mainstream framework c
 BN / DROP are Phase 3 additions (v0.10.0):
 - BN: symbolic `⊞`, verbose `BATCH_NORM`
 - DROP: symbolic `≋`, verbose `DROPOUT`
+
+## Assembler Features (v0.11.0)
+
+### Code labels for CALL / JUMP / JMPT / JMPF
+
+Labels are declared on their own line with a leading colon, and referenced with `@labelname`:
+
+```
+:loss_step                    ; label declaration
+  LOSS R8 R0 R1 #0
+  RET
+
+CALL @loss_step               ; resolved at assemble time
+JUMP @end                     ; forward references work
+:end
+HALT
+```
+
+- Numeric `#offset` form continues to work unchanged: `JMPT #-23` etc.
+- Forward references resolved via two-pass assembly.
+- Duplicate labels and unresolved `@labels` produce hard errors at assemble time.
+- Labels are file-local (within the assembled program; see multi-file CLI for cross-file linking via concatenation).
+
+The standard library file [programs/stdlib_routines.nml](../programs/stdlib_routines.nml) demonstrates the routine pattern (`:linear_forward`, `:linear_grad`, `:mse_residual`, etc.). Transformer-block routines live in [programs/transformer_stdlib.nml](../programs/transformer_stdlib.nml).
+
+### Multi-file CLI
+
+The runtime accepts multiple `.nml` files; they are concatenated in argv order before assembly:
+
+```bash
+./bin/nml my_program.nml programs/stdlib_routines.nml [data.nml.data]
+```
+
+- File classification by suffix: `*.nml.data` → data file (max 1), anything else → program (max 16).
+- The first program file is the entry point. Execution starts at instruction 0.
+- Stdlib routines must appear AFTER the user's `HALT` to avoid fall-through execution.
+- Labels are global across all concatenated files; duplicate labels across files are a hard error.
 
 ## Encoding Format
 

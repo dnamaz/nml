@@ -1,0 +1,106 @@
+; ═══════════════════════════════════════════════════════════════════════
+; 2-layer MLP — STDLIB PORT
+; Same architecture, init, and hyperparameters as _xor_mlp_baseline.nml.
+; Uses :linear_forward, :mse_residual, :linear_grad from stdlib.nml.
+; Persistent regs (RK-RP) hold params + data; intermediates saved to
+; RQ (h) and RR (h_pre) for use in backward.
+; ═══════════════════════════════════════════════════════════════════════
+
+; ── Data → persistent regs ──
+ALLC R0 #[4,2] 0.0,0.0,0.0,1.0,1.0,0.0,1.0,1.0
+ALLC R1 #[4,1] 0.0,1.0,1.0,0.0
+MOV  RK R0
+MOV  RL R1
+
+; ── Init parameters → persistent regs ──
+ALLC R2 #[2,4] 0.30,-0.20,0.10,-0.40,0.20,0.40,-0.30,0.10
+LEAF R3 #0.0
+ALLC R4 #[4,1] 0.50,-0.30,0.20,0.40
+LEAF R5 #0.0
+MOV  RM R2          ; W1
+MOV  RN R3          ; b1
+MOV  RO R4          ; W2
+MOV  RP R5          ; b2
+
+LOOP #3000
+  ; ── Forward layer 1: linear_forward(x=RK, W=RM, b=RN), then ReLU ──
+  MOV  R0 RK
+  MOV  R1 RM
+  MOV  R2 RN
+  CALL @linear_forward     ; R8 = h_pre
+  MOV  RR R8               ; save h_pre for RELU_BK
+  RELU R8 R8               ; R8 = h
+  MOV  RQ R8               ; save h for layer 2 backward
+
+  ; ── Forward layer 2: linear_forward(x=h, W=RO, b=RP) ──
+  MOV  R0 R8
+  MOV  R1 RO
+  MOV  R2 RP
+  CALL @linear_forward     ; R8 = pred
+
+  ; ── Loss + residual: mse_residual(pred=R8, y=RL) ──
+  MOV  R0 R8
+  MOV  R1 RL
+  CALL @mse_residual       ; R8 = loss, R9 = pred - y
+  SCLR RG R9 #0.5          ; dpred = 2/N * residual
+
+  ; ── Layer 2 backward: linear_grad(x=h, W=W2, dy=dpred) ──
+  MOV  R0 RQ
+  MOV  R1 RO
+  CALL @linear_grad        ; R8=dW2, R9=dh, RA=db2
+  MOV  R5 R8               ; save dW2 (next CALL will clobber R8)
+  MOV  R6 RA               ; save db2
+
+  ; ── ReLU backward: dh_pre = dh * (h_pre > 0) ──
+  RELU_BK RG R9 RR
+
+  ; ── Layer 1 backward: linear_grad(x=x, W=W1, dy=dh_pre) ──
+  MOV  R0 RK
+  MOV  R1 RM
+  CALL @linear_grad        ; R8=dW1, R9=dx_unused, RA=db1
+
+  ; ── SGD updates ──
+  WUPD RM R8 #0.1          ; W1
+  WUPD RN RA #0.1          ; b1
+  WUPD RO R5 #0.1          ; W2 (from saved)
+  WUPD RP R6 #0.1          ; b2 (from saved)
+ENDP
+
+; ── Final inference (using stdlib too) ──
+MOV  R0 RK
+MOV  R1 RM
+MOV  R2 RN
+CALL @linear_forward
+RELU R8 R8
+MOV  R0 R8
+MOV  R1 RO
+MOV  R2 RP
+CALL @linear_forward
+
+ST R8 @final_pred
+ST RM @final_W1
+ST RN @final_b1
+ST RO @final_W2
+ST RP @final_b2
+HALT
+
+; ═══════════════════════════════════════════════════════════════════════
+; STDLIB ROUTINES
+; ═══════════════════════════════════════════════════════════════════════
+:linear_forward
+  MMUL R8 R0 R1
+  SADD R8 R8 R2
+  RET
+
+:linear_grad
+  TRNS RB R0
+  MMUL R8 RB RG
+  TRNS RC R1
+  MMUL R9 RG RC
+  RDUC RA RG #0
+  RET
+
+:mse_residual
+  LOSS R8 R0 R1 #0
+  MSUB R9 R0 R1
+  RET

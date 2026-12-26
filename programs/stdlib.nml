@@ -1,0 +1,143 @@
+; ═══════════════════════════════════════════════════════════════════════
+; NML Standard Library — Training Routines (v1)
+;
+; This file is BOTH a reference document and a self-test. Running it
+; (./nml programs/stdlib.nml) exercises each routine and stores the
+; results to memory slots that you can verify against the inline
+; expected values in the comments.
+;
+; To use these routines in your own program, copy the ROUTINES BLOCK
+; (between the marked delimiters) to the bottom of your .nml file,
+; AFTER your own HALT instruction. Labels are file-local at assemble
+; time — there is no cross-file linker yet.
+; ═══════════════════════════════════════════════════════════════════════
+; CALLING CONVENTION
+; ═══════════════════════════════════════════════════════════════════════
+;
+;   ARG REGISTERS    R0–R3    Caller writes inputs here before CALL.
+;   RETURN REGISTERS R8–RA    Callee writes outputs here.
+;   CALLER-SAVED     R4–R7    Caller must save before CALL if needed.
+;   CALLEE-SCRATCH   RB, RC   Routines may freely clobber. Never live
+;                              across CALL.
+;   GRADIENT REGS    RG, RH, RI  By spec: gradient tensors. Routines may
+;                              use as scratch UNLESS the routine name
+;                              implies a gradient input (then RG is the
+;                              incoming dy by convention).
+;   LEARNING RATE    RJ       By spec. Globally stable; do not clobber.
+;   PERSISTENT       RK–RV    Caller's parameters / optimizer state.
+;                              Routines NEVER touch these.
+;
+; Rule for stdlib authors: a routine may freely clobber R4–R7, RB, RC,
+; RG/RH/RI (when not a documented input). It must not touch RK–RV.
+; ═══════════════════════════════════════════════════════════════════════
+
+; ── SELF-TEST DRIVER ────────────────────────────────────────────────
+; Test 1: linear_forward — y = x @ W + b  with N=2, Din=1, Dout=1
+;   x=[[1],[2]], W=[[3]], b=0.5  →  y = [[3.5],[6.5]]
+ALLC R0 #[2,1] 1.0,2.0
+ALLC R1 #[1,1] 3.0
+LEAF R2 #0.5
+CALL @linear_forward
+ST   R8 @test_lin_fwd          ; expected [[3.5],[6.5]]
+
+; Test 2: mse_residual — pred=[[3.5],[6.5]], y=[[3.0],[7.0]]
+;   residual = [[0.5],[-0.5]]
+;   loss = mean((0.25 + 0.25)) = 0.25
+ALLC R0 #[2,1] 3.5,6.5
+ALLC R1 #[2,1] 3.0,7.0
+CALL @mse_residual
+ST   R8 @test_mse_loss         ; expected 0.25
+ST   R9 @test_mse_resid        ; expected [[0.5],[-0.5]]
+
+; Test 3: linear_grad — x=[[1],[2]], W=[[3]], dy=[[0.5],[-0.5]]
+;   dW = x^T @ dy = [[1,2]] @ [[0.5],[-0.5]] = [[-0.5]]
+;   dx = dy @ W^T = [[0.5],[-0.5]] @ [[3]]   = [[1.5],[-1.5]]
+;   db = sum(dy)  = 0.0
+ALLC R0 #[2,1] 1.0,2.0
+ALLC R1 #[1,1] 3.0
+ALLC RG #[2,1] 0.5,-0.5
+CALL @linear_grad
+ST   R8 @test_grad_dW          ; expected [[-0.5]]
+ST   R9 @test_grad_dx          ; expected [[1.5],[-1.5]]
+ST   RA @test_grad_db          ; expected 0.0
+
+HALT
+; ═══════════════════════════════════════════════════════════════════════
+; ROUTINES BLOCK BEGIN — copy from here to end of file into your program
+; (the HALT above must appear before this block, or routines will fall
+;  through from the top and execute as straight-line code)
+; ═══════════════════════════════════════════════════════════════════════
+
+; ── linear_forward ────────────────────────────────────────────────────
+; Compute y = x @ W + b  (bias must be scalar; for vector bias, use
+; MADD with a [1, Dout] tensor that broadcasts).
+;   IN:  R0 = x [N, Din],  R1 = W [Din, Dout],  R2 = b (scalar)
+;   OUT: R8 = y [N, Dout]
+:linear_forward
+  MMUL R8 R0 R1
+  SADD R8 R8 R2
+  RET
+
+; ── linear_grad ──────────────────────────────────────────────────────
+; Backward pass for a linear layer. Caller supplies dy in RG (the
+; gradient flowing back from downstream).
+;   IN:  R0 = x [N, Din],  R1 = W [Din, Dout],  RG = dy [N, Dout]
+;   OUT: R8 = dW [Din, Dout]   (= x^T @ dy)
+;        R9 = dx [N, Din]      (= dy @ W^T, for chaining backward)
+;        RA = db (scalar)      (= sum(dy), for scalar-bias models)
+;   CLOBBERS: RB, RC
+:linear_grad
+  TRNS RB R0
+  MMUL R8 RB RG
+  TRNS RC R1
+  MMUL R9 RG RC
+  RDUC RA RG #0
+  RET
+
+; ── mse_residual ─────────────────────────────────────────────────────
+; Mean-squared-error loss plus the unscaled residual (pred - y).
+; Caller scales the residual to form the gradient (typically by 2/N
+; for MSE) — this keeps the routine batch-size agnostic.
+;   IN:  R0 = pred [N, D],  R1 = y [N, D]
+;   OUT: R8 = loss (scalar, mean of squared residuals)
+;        R9 = residual = (pred - y), unscaled, same shape as pred
+:mse_residual
+  LOSS R8 R0 R1 #0
+  MSUB R9 R0 R1
+  RET
+
+; ═══════════════════════════════════════════════════════════════════════
+; ROUTINES BLOCK END
+;
+; ── Adam update (inline pattern, not a CALLable routine) ─────────────
+; Adam needs per-parameter state (m, v) which lives in memory slots —
+; one pair per parameter. The pattern below is for ONE parameter; copy
+; and rename @adam_m_X / @adam_v_X for each additional parameter.
+;
+; This pattern uses the new NML-R math opcodes (RSQRT, POWS) that
+; previously made Adam impossible to compose at the source level.
+;
+; Per-step (assumes param in RK, its grad in R1):
+;   LD    RB @adam_m_p1
+;   LD    RC @adam_v_p1
+;   ; m = β1 * m + (1-β1) * g
+;   SCLR  RB RB #0.9
+;   SCLR  RH R1  #0.1
+;   MADD  RB RB RH
+;   ; v = β2 * v + (1-β2) * g²
+;   EMUL  RH R1 R1
+;   SCLR  RC RC #0.999
+;   SCLR  RH RH #0.001
+;   MADD  RC RC RH
+;   ; param -= lr * m / sqrt(v + ε)
+;   SADD  RH RC #0.00000001
+;   RSQRT RH RH                ; new opcode
+;   EMUL  RH RH RB
+;   SCLR  RH RH #0.001         ; lr
+;   MSUB  RK RK RH
+;   ST    RB @adam_m_p1
+;   ST    RC @adam_v_p1
+;
+; Bias correction (1 - β^t) requires POWS — pattern omitted here for
+; brevity; the new POWS opcode makes it trivial: POWS RH R5 #t.
+; ═══════════════════════════════════════════════════════════════════════

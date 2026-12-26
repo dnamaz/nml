@@ -1,0 +1,45 @@
+; ═══════════════════════════════════════════════════════════════════════
+; NML stdlib — pure routines, no top-level code, no HALT.
+;
+; Designed to be passed as an additional file on the CLI:
+;   ./nml my_program.nml programs/stdlib_routines.nml
+;
+; The runtime concatenates all .nml files in argv order. Your program's
+; HALT terminates execution before reaching this file's contents — but
+; the routines below are still assembled, so CALL @label resolves.
+;
+; Calling convention: see programs/stdlib.nml for the full spec.
+;   IN args:  R0–R3      OUT returns: R8–RA      Persistent: RK–RV
+;   Scratch:  R4–R7, RB, RC, RG/RH/RI (when not docs as input)
+; ═══════════════════════════════════════════════════════════════════════
+
+; ── linear_forward ──  y = x @ W + b   (b is scalar)
+;   IN:  R0=x [N,Din], R1=W [Din,Dout], R2=b (scalar)
+;   OUT: R8=y [N,Dout]
+:linear_forward
+  MMUL R8 R0 R1
+  SADD R8 R8 R2
+  RET
+
+; ── linear_grad ──  Backward for y = x @ W + b
+;   IN:  R0=x [N,Din], R1=W [Din,Dout], RG=dy [N,Dout]
+;   OUT: R8=dW [Din,Dout]   (= x^T @ dy)
+;        R9=dx [N,Din]      (= dy @ W^T, for chaining backward)
+;        RA=db (scalar)     (= sum(dy))
+;   CLOBBERS: RB, RC
+:linear_grad
+  TRNS RB R0
+  MMUL R8 RB RG
+  TRNS RC R1
+  MMUL R9 RG RC
+  RDUC RA RG #0
+  RET
+
+; ── mse_residual ──  MSE loss + unscaled residual (caller scales by 2/N)
+;   IN:  R0=pred [N,D], R1=y [N,D]
+;   OUT: R8=loss (scalar mean of squared residuals)
+;        R9=residual = (pred - y), unscaled, same shape as pred
+:mse_residual
+  LOSS R8 R0 R1 #0
+  MSUB R9 R0 R1
+  RET

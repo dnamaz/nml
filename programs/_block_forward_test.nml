@@ -1,0 +1,54 @@
+; ═══════════════════════════════════════════════════════════════════════
+; Forward pass through ONE full transformer block (attn + ffn).
+; Run with:
+;   ./bin/nml programs/_block_forward_test.nml programs/transformer_stdlib.nml
+;
+; Dimensions: N=4 (seq), D=8 (embed), H=16 (FFN hidden)
+; ═══════════════════════════════════════════════════════════════════════
+
+; Wq, Wk, Wv, Wo  [8,8] each — allocate zero, fill with RANDN(0, 0.1)
+ALLC R0 #[8,8]
+RANDN R0 #0.0 #0.1
+MOV   RK R0
+
+ALLC R0 #[8,8]
+RANDN R0 #0.0 #0.1
+MOV   RL R0
+
+ALLC R0 #[8,8]
+RANDN R0 #0.0 #0.1
+MOV   RM R0
+
+ALLC R0 #[8,8]
+RANDN R0 #0.0 #0.1
+MOV   RN R0
+
+; γ1, γ2 = ones [8]  — allocate zero then add scalar 1.0
+ALLC R0 #[8]
+SADD R0 R0 #1.0
+MOV  RO R0
+MOV  RP R0
+
+; FFN W1 [8,16], W2 [16,8]
+ALLC R0 #[8,16]
+RANDN R0 #0.0 #0.1
+MOV   RQ R0
+
+ALLC R0 #[16,8]
+RANDN R0 #0.0 #0.1
+MOV   RR R0
+
+; Random input x [4, 8]
+ALLC R0 #[4,8]
+RANDN R0 #0.0 #1.0
+ST    R0 @x_in
+
+; ── Forward through one full transformer block ──
+CALL @transformer_attn         ; R8 = x + attn(rmsnorm(x))
+ST   R8 @after_attn
+
+MOV  R0 R8
+CALL @transformer_ffn          ; R8 = R0 + ffn(rmsnorm(R0))
+ST   R8 @block_out
+
+HALT

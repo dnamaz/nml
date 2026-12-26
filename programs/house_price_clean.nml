@@ -1,0 +1,56 @@
+; ═══════════════════════════════════════════════════════════════════════
+; House Price Predictor — uses the stdlib via multi-file CLI.
+; Run with:
+;   ./bin/nml programs/house_price_clean.nml \
+;             programs/stdlib_routines.nml  \
+;             programs/house_price.nml.data
+;
+; This file contains NO routine definitions. The CALL @linear_forward
+; etc. resolve against stdlib_routines.nml, which the runtime
+; concatenates after this file before assembly.
+;
+; Expected: identical output to house_price.nml /
+;           house_price_stdlib.nml (learned_weight=0.8766,
+;           learned_bias=0.0817, predicted_price=$347,692.53).
+; ═══════════════════════════════════════════════════════════════════════
+
+LD   R0 @house_sizes
+LD   R1 @prices
+SCLR R0 R0 #0.0005
+SCLR R1 R1 #0.000002
+MOV  RK R0
+MOV  RL R1
+
+LD   R2 @init_weight
+LEAF R3 #0.0
+MOV  RM R2
+MOV  RN R3
+
+LOOP #2000
+  MOV  R0 RK
+  MOV  R1 RM
+  MOV  R2 RN
+  CALL @linear_forward
+  MOV  R0 R8
+  MOV  R1 RL
+  CALL @mse_residual
+  SCLR RG R9 #0.2857
+  MOV  R0 RK
+  MOV  R1 RM
+  CALL @linear_grad
+  WUPD RM R8 #0.01
+  WUPD RN RA #0.01
+ENDP
+
+ST   RM @learned_weight
+ST   RN @learned_bias
+
+LD   R0 @query
+SCLR R0 R0 #0.0005
+MOV  R1 RM
+MOV  R2 RN
+CALL @linear_forward
+SCLR R8 R8 #500000.0
+ST   R8 @predicted_price
+
+HALT
