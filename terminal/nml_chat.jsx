@@ -6,15 +6,11 @@ function _getPort() {
     return new URLSearchParams(window.location.search).get("port") || "8082";
   } catch { return "8082"; }
 }
-function _getThinkPort() {
-  try {
-    return new URLSearchParams(window.location.search).get("think_port") || "8084";
-  } catch { return "8084"; }
-}
 const NML_PORT = _getPort();
 const API_BASE = `http://localhost:${NML_PORT}/v1`;
 const EXEC_BASE = `http://localhost:${NML_PORT}`;
-const THINK_BASE = `http://localhost:${_getThinkPort()}/v1`;
+// Think model is accessed through the main nml_server proxy route.
+const THINK_BASE = `http://localhost:${NML_PORT}/v1/think`;
 
 const EXPLAIN_SYSTEM_PROMPT =
   "You are an NML expert explaining a program and its runtime output. " +
