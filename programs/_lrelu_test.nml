@@ -1,0 +1,35 @@
+; ═══════════════════════════════════════════════════════════════════════
+; LRELU smoke test — forward and backward
+; Forward: LRELU R8 R0 #0.01
+;   x = [-2.0, -0.5, 0.0, 0.5, 2.0]
+;   y = [-0.02, -0.005, 0.0, 0.5, 2.0]
+;
+; Backward: LRELU_BK R8 grad input #0.01
+;   grad  = [1.0, 1.0, 1.0, 1.0, 1.0]
+;   input = [-2.0, -0.5, 0.0, 0.5, 2.0]
+;   dx    = [0.01, 0.01, 0.01, 1.0, 1.0]   (input>0 → 1, else → α)
+;
+; Default-α form: LRELU R7 R0 (no immediate → α=0.01)
+;   should produce the same forward as LRELU R8 R0 #0.01
+; ═══════════════════════════════════════════════════════════════════════
+
+ALLC R0 #[5] -2.0,-0.5,0.0,0.5,2.0
+
+; explicit alpha
+LRELU R8 R0 #0.01
+ST R8 @lrelu_explicit
+
+; default alpha
+LRELU R7 R0
+ST R7 @lrelu_default
+
+; backward
+ALLC R1 #[5] 1.0,1.0,1.0,1.0,1.0
+LRELU_BK R6 R1 R0 #0.01
+ST R6 @lrelu_bk
+
+; non-default alpha (α=0.2) for sanity
+LRELU R5 R0 #0.2
+ST R5 @lrelu_alpha02
+
+HALT

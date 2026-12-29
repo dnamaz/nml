@@ -1,0 +1,244 @@
+; ═══════════════════════════════════════════════════════════════════════
+; NML transformer stdlib — block-granularity routines.
+;
+; These are "real" stdlib routines: bodies of 8-15 instructions that
+; comfortably amortize the 3-5 instruction marshal cost. The
+; per-call savings are small but they grow with the depth of the
+; transformer (each layer is one CALL per routine).
+;
+; Pass alongside your program:
+;   ./bin/nml my_transformer.nml programs/transformer_stdlib.nml
+;
+; ═══════════════════════════════════════════════════════════════════════
+; CALLING CONVENTION (recap from stdlib.nml + transformer-specific)
+; ═══════════════════════════════════════════════════════════════════════
+;
+; Standard:
+;   ARG R0–R3, OUT R8–RA, CALLER-SAVED R4–R7, SCRATCH RB, RC
+;
+; Transformer-specific persistent register allocation (the caller is
+; expected to pre-load these and the routines will read from them):
+;
+;   RK = Wq  [D, D]    Attention query projection
+;   RL = Wk  [D, D]    Attention key projection
+;   RM = Wv  [D, D]    Attention value projection
+;   RN = Wo  [D, D]    Attention output projection
+;   RO = γ1  [D]       RMSNorm gamma for attention sub-block
+;   RP = γ2  [D]       RMSNorm gamma for FFN sub-block
+;   RQ = W1  [D, H]    FFN up-projection
+;   RR = W2  [H, D]    FFN down-projection
+;   RS = saved x       Residual scratch (each routine writes this)
+;
+; Adam state (per-parameter; user must allocate matching-shape zero
+; tensors and store to these slots BEFORE the first call):
+;   @adam_m, @adam_v
+;
+; Hyperparameters baked into :adamw_step (v1; reasonable defaults for
+; transformer training):
+;   lr=0.001, β1=0.9, β2=0.999, ε=1e-8, weight_decay=0.01
+; ═══════════════════════════════════════════════════════════════════════
+
+
+; ── :transformer_attn ────────────────────────────────────────────────
+; One attention sub-block: y = x + Wo @ Attn(RMSNorm(x))
+;   IN:  R0 = x [N, D]
+;   PARAMS (persistent): RK=Wq, RL=Wk, RM=Wv, RN=Wo, RO=γ1
+;   OUT: R8 = x + attention_output
+;   CLOBBERS: R4, R5, R6, RB, RC, RS
+:transformer_attn
+  MOV     RS R0
+  RMSNORM R4 R0 RO
+  MMUL    R5 R4 RK          ; Q
+  MMUL    R6 R4 RL          ; K
+  MMUL    RB R4 RM          ; V
+  ATTN    RC R5 R6 RB       ; attn output [N, D]
+  MMUL    R4 RC RN          ; project
+  MADD    R8 RS R4          ; residual
+  RET
+
+
+; ── :transformer_ffn ─────────────────────────────────────────────────
+; One FFN sub-block: y = x + W2 @ GELU(W1 @ RMSNorm(x))
+;   IN:  R0 = x [N, D]
+;   PARAMS (persistent): RP=γ2, RQ=W1 [D,H], RR=W2 [H,D]
+;   OUT: R8 = x + ffn_output
+;   CLOBBERS: R4, R5, R6, RS
+:transformer_ffn
+  MOV     RS R0
+  RMSNORM R4 R0 RP
+  MMUL    R5 R4 RQ          ; up-project [N, H]
+  GELU    R5 R5
+  MMUL    R6 R5 RR          ; down-project [N, D]
+  MADD    R8 RS R6          ; residual
+  RET
+
+
+; ── :transformer_ffn_bk ──────────────────────────────────────────────
+; Backward through one FFN sub-block. Recomputes forward intermediates.
+;
+;   IN:  R0 = original x [N, D]   (the same x passed to :transformer_ffn)
+;        RG = dy [N, D]           (gradient flowing back into the block)
+;   PARAMS (persistent): RP=γ2, RQ=W1 [D,H], RR=W2 [H,D]
+;   OUT: R8 = dx [N, D]
+;        @dW1, @dW2 (weight gradients for optimizer)
+;   CLOBBERS: R1–R7
+;
+; Note: γ gradient (dγ) is NOT computed (RMSNORM_BK assumes γ=1).
+:transformer_ffn_bk
+  ; ─ Recompute forward intermediates ─
+  RMSNORM R1 R0 RP              ; R1 = x_norm
+  MMUL    R2 R1 RQ              ; R2 = h_pre [N, H]
+  GELU    R3 R2                 ; R3 = h     [N, H]   (keep R2 for GELU_BK)
+
+  ; ─ Backward through W2: dh = dy @ W2^T,  dW2 = h^T @ dy ─
+  TRNS    R4 RR                 ; W2^T [D, H]
+  MMUL    R5 RG R4              ; R5 = dh [N, H]
+  TRNS    R6 R3                 ; h^T [H, N]
+  MMUL    R7 R6 RG              ; R7 = dW2 [H, D]
+  ST      R7 @dW2
+
+  ; ─ Backward through GELU: dh_pre = GELU_BK(dh, h_pre) ─
+  GELU_BK R7 R5 R2              ; impl order: Rd Rgrad Rinput
+
+  ; ─ Backward through W1: dx_norm = dh_pre @ W1^T,  dW1 = x_norm^T @ dh_pre ─
+  TRNS    R4 RQ                 ; W1^T [H, D]
+  MMUL    R5 R7 R4              ; R5 = dx_norm [N, D]
+  TRNS    R6 R1                 ; x_norm^T [D, N]
+  MMUL    R4 R6 R7              ; R4 = dW1 [D, H]
+  ST      R4 @dW1
+
+  ; ─ Backward through RMSNorm (full: returns dx AND dγ) ─
+  RMSNORM_BK_G R4 R7 R5 R0 RP   ; dx_pre = R4, dγ2 = R7
+  ST      R7 @dgamma2
+
+  ; ─ Add residual gradient: dx = dy + dx_pre ─
+  MADD    R8 RG R4
+  RET
+
+
+; ── :transformer_attn_bk ─────────────────────────────────────────────
+; Backward through one attention sub-block.
+; Recomputes forward intermediates internally (no activation cache).
+; This is ~25-instruction body → comfortable block granularity.
+;
+;   IN:  R0 = original x [N, D]   (the same x passed to :transformer_attn)
+;        RG = dy [N, D]           (gradient flowing back into the block)
+;   PARAMS (persistent): RK=Wq, RL=Wk, RM=Wv, RN=Wo, RO=γ1
+;   OUT: R8 = dx [N, D]            (gradient w.r.t. block input)
+;        @dWq, @dWk, @dWv, @dWo    (weight gradients for optimizer)
+;   CLOBBERS: R1–R7, RA–RF
+;
+; Note: γ gradient (dγ) is NOT computed. RMSNORM_BK assumes γ=1 in
+; current implementation; if you actually train γ, extend this routine.
+:transformer_attn_bk
+  ; ─ Recompute forward intermediates ─
+  RMSNORM R1 R0 RO              ; R1 = x_norm
+  MMUL    R2 R1 RK              ; R2 = Q
+  MMUL    R3 R1 RL              ; R3 = K
+  MMUL    R4 R1 RM              ; R4 = V
+  ATTN    R5 R2 R3 R4           ; R5 = attn_out  (before Wo)
+
+  ; ─ Backward through Wo: dattn_out = dy @ Wo^T,  dWo = attn_out^T @ dy ─
+  TRNS    R6 RN
+  MMUL    R7 RG R6              ; R7 = dattn_out
+  TRNS    RA R5
+  MMUL    RB RA RG              ; RB = dWo
+  ST      RB @dWo
+
+  ; ─ ATTN_BK writes dQ, dK, dV into RC, RD, RE ─
+  ATTN_BK RC R7 R2 R3 R4
+
+  ; ─ Backward through Wq: dx_q = dQ @ Wq^T,  dWq = x_norm^T @ dQ ─
+  TRNS    RF RK
+  MMUL    R7 RC RF              ; dx_q (accumulating in R7)
+  TRNS    RB R1                 ; x_norm^T
+  MMUL    RA RB RC              ; dWq
+  ST      RA @dWq
+
+  ; ─ Backward through Wk: accumulate dx, save dWk ─
+  TRNS    RF RL
+  MMUL    RA RD RF              ; dx_k
+  MADD    R7 R7 RA              ; R7 += dx_k
+  MMUL    RA RB RD              ; dWk
+  ST      RA @dWk
+
+  ; ─ Backward through Wv: accumulate dx, save dWv ─
+  TRNS    RF RM
+  MMUL    RA RE RF              ; dx_v
+  MADD    R7 R7 RA              ; R7 = dx_norm  (sum of dx_q + dx_k + dx_v)
+  MMUL    RA RB RE              ; dWv
+  ST      RA @dWv
+
+  ; ─ Backward through RMSNorm (full: returns dx AND dγ) ─
+  RMSNORM_BK_G RA RB R7 R0 RO   ; dx_pre = RA, dγ1 = RB
+  ST      RB @dgamma1
+
+  ; ─ Add residual gradient: dx = dy + dx_pre ─
+  MADD    R8 RG RA
+  RET
+
+
+; ── :adamw_step ──────────────────────────────────────────────────────
+; AdamW (decoupled weight decay) update for one parameter, in-place.
+; Now WITH bias correction (uses POWR opcode).
+;
+; CRITICAL LIMITATIONS — read before using:
+;   - Operates on @adam_m and @adam_v memory slots. For multiple
+;     parameters, copy this routine and rename the slots and label.
+;     There is no way to parameterize slot names in NML today.
+;   - Hyperparameters baked in: lr=0.001, β1=0.9, β2=0.999, ε=1e-8,
+;     λ=0.01. Edit immediates in this routine to change them.
+;   - Caller must initialize @adam_m and @adam_v as zero tensors
+;     matching the parameter's shape BEFORE the first call.
+;   - Caller must maintain a step counter t and pass it in R2 as
+;     a 1-element scalar tensor. t starts at 1 (NOT 0 — bias
+;     correction divides by 1-β^t, which is 0 at t=0).
+;
+;   IN:  R0 = param [any shape]   (updated in place)
+;        R1 = grad  [matching shape]
+;        R2 = step counter t (scalar tensor; >= 1)
+;   OUT: R0 = updated param (in place)
+;   CLOBBERS: R3, R4, RB, RC, RH
+:adamw_step
+  LD    RB @adam_m              ; m_prev
+  LD    RC @adam_v              ; v_prev
+
+  ; m = 0.9 * m + 0.1 * g
+  SCLR  RB RB #0.9
+  SCLR  RH R1 #0.1
+  MADD  RB RB RH
+
+  ; v = 0.999 * v + 0.001 * g²
+  EMUL  RH R1 R1
+  SCLR  RC RC #0.999
+  SCLR  RH RH #0.001
+  MADD  RC RC RH
+
+  ; ── Bias correction ──
+  ; bc1 = 1 - 0.9^t   (scalar)
+  LEAF  RH #0.9
+  POWR  RH RH R2
+  SCLR  RH RH #-1.0
+  SADD  RH RH #1.0
+  EDIV  R3 RB RH                ; m_hat = m / bc1  (broadcast)
+
+  ; bc2 = 1 - 0.999^t  (scalar)
+  LEAF  RH #0.999
+  POWR  RH RH R2
+  SCLR  RH RH #-1.0
+  SADD  RH RH #1.0
+  EDIV  R4 RC RH                ; v_hat = v / bc2  (broadcast)
+
+  ; param -= lr * m_hat / sqrt(v_hat + ε)
+  SADD  RH R4 #0.00000001
+  RSQRT RH RH
+  EMUL  RH RH R3
+  SCLR  RH RH #0.001            ; * lr
+  MSUB  R0 R0 RH                ; param -= update
+
+  ; AdamW decoupled weight decay: param *= (1 - lr*λ)
+  WDECAY R0 #0.00001
+
+  ST    RB @adam_m
+  ST    RC @adam_v
+  RET

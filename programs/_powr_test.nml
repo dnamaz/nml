@@ -1,0 +1,19 @@
+; POWR smoke test: pow with exponent from a register
+; pow(0.9, 5) = 0.59049
+; pow(2.0, 3) = 8.0
+LEAF R0 #0.9
+LEAF R1 #5.0
+POWR R2 R0 R1
+ST   R2 @powr_09_5         ; expect ~0.59049
+
+LEAF R0 #2.0
+LEAF R1 #3.0
+POWR R3 R0 R1
+ST   R3 @powr_2_3          ; expect 8.0
+
+; Element-wise: tensor base, scalar exponent
+ALLC R0 #[3] 2.0,3.0,4.0
+LEAF R1 #2.0
+POWR R4 R0 R1
+ST   R4 @powr_vec_sq       ; expect [4, 9, 16]
+HALT

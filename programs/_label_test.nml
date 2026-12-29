@@ -1,0 +1,36 @@
+; ═══════════════════════════════════════════
+; Code label smoke test
+; Exercises :label / @label for CALL, JUMP, JMPT, JMPF
+; Expected trace (as visible via HALT state):
+;   - CALL @double reaches the subroutine, returns R8 = 6.0
+;   - Forward-ref JUMP @end skips the TRAP
+;   - Backward-ref JMPT in loop runs 3 times
+; ═══════════════════════════════════════════
+
+LEAF R0 #3.0            ; x = 3
+CALL @double            ; forward ref → subroutine below
+ST   R8 @result_double  ; expect 6.0
+
+LEAF RD #3.0            ; loop counter = 3
+LEAF RC #0.0            ; accumulator = 0
+
+:loop_start
+LEAF R1 #1.0
+SADD RC RC R1           ; acc += 1
+SSUB RD RD R1           ; counter -= 1
+CMPI RD #0              ; flag = (counter < 0)
+JMPF @loop_start        ; backward ref → continue while counter >= 0
+
+ST   RC @loop_count     ; expect 4.0 (counter started at 3, loop runs for 3,2,1,0 → 4 increments)
+
+JUMP @end               ; forward ref → skip the TRAP
+TRAP #99                ; must not execute
+
+:end
+HALT
+
+; ── Subroutine defined below the call site (tests forward ref for CALL) ──
+:double
+LEAF R1 #2.0
+EMUL R8 R0 R1           ; R8 = x * 2
+RET

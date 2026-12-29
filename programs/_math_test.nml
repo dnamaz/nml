@@ -1,0 +1,25 @@
+; ═══════════════════════════════════════════
+; Smoke test for new NML-R math opcodes
+; RSQRT, RCP, POWS — element-wise math primitives
+; Expected:
+;   R0  = [4.0, 9.0, 16.0]   (input)
+;   R1  = RSQRT R0           = [0.5, 0.333..., 0.25]
+;   R2  = RCP   R0           = [0.25, 0.111..., 0.0625]
+;   R3  = POWS  R0 #0.5      = [2.0, 3.0, 4.0]      (sqrt)
+;   R4  = POWS  R0 #2.0      = [16.0, 81.0, 256.0]  (square)
+;   R5  = POWS  R0 #-1.0     = [0.25, 0.111..., 0.0625]  (matches RCP)
+; ═══════════════════════════════════════════
+
+ALLC R0 #[3] 4.0,9.0,16.0
+RSQRT R1 R0
+RCP   R2 R0
+POWS  R3 R0 #0.5
+POWS  R4 R0 #2.0
+POWS  R5 R0 #-1.0
+
+ST R1 @rsqrt_out
+ST R2 @rcp_out
+ST R3 @sqrt_out
+ST R4 @square_out
+ST R5 @neg1_out
+HALT

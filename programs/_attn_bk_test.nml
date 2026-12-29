@@ -1,0 +1,63 @@
+; ═══════════════════════════════════════════════════════════════════════
+; :transformer_attn_bk smoke test — runs forward + backward through one
+; attention sub-block, verifies shapes propagate and no NaN.
+;
+; Run with:
+;   ./bin/nml programs/_attn_bk_test.nml programs/transformer_stdlib.nml
+;
+; Dimensions: N=4 (seq), D=8 (embed)
+;
+; What it tests:
+;   - :transformer_attn forward produces R8 with shape [4,8]
+;   - :transformer_attn_bk backward produces:
+;       R8 = dx [4,8]
+;       @dWq, @dWk, @dWv, @dWo all [8,8]
+;   - All gradients are finite (not NaN/inf)
+;
+; This does NOT verify gradient correctness — that needs finite-
+; difference checking or a training-loop convergence test (see
+; _attn_train_test.nml for the latter).
+; ═══════════════════════════════════════════════════════════════════════
+
+; ── Init weights ──
+ALLC R0 #[8,8]
+RANDN R0 #0.0 #0.1
+MOV   RK R0                    ; Wq
+
+ALLC R0 #[8,8]
+RANDN R0 #0.0 #0.1
+MOV   RL R0                    ; Wk
+
+ALLC R0 #[8,8]
+RANDN R0 #0.0 #0.1
+MOV   RM R0                    ; Wv
+
+ALLC R0 #[8,8]
+RANDN R0 #0.0 #0.1
+MOV   RN R0                    ; Wo
+
+ALLC R0 #[8]
+SADD  R0 R0 #1.0
+MOV   RO R0                    ; γ = ones
+
+; ── Random input + save it for backward ──
+ALLC R0 #[4,8]
+RANDN R0 #0.0 #1.0
+ST    R0 @x_in
+MOV   RT R0                    ; persist x for re-use after CALL
+
+; ── Forward ──
+CALL @transformer_attn         ; R8 = block_out
+ST    R8 @block_out
+
+; ── Synthetic incoming gradient: simulate dy = block_out - x (just a
+;     non-trivial pattern; in real training this is dL/d_block_out) ──
+MSUB  R0 R8 RT                 ; dy = block_out - x
+MOV   RG R0                    ; place dy in RG (the convention)
+MOV   R0 RT                    ; restore x in R0 for backward
+
+; ── Backward ──
+CALL @transformer_attn_bk      ; R8 = dx; @dWq..@dWo populated
+
+ST    R8 @dx_out
+HALT

@@ -1,0 +1,139 @@
+; ═══════════════════════════════════════════════════════════════════════
+; Train ONE FULL transformer block (attention + FFN) end-to-end in NML.
+;
+; Run with:
+;   ./bin/nml programs/_full_block_train_test.nml programs/transformer_stdlib.nml
+;
+; Architecture:
+;   x → :transformer_attn → :transformer_ffn → pred
+;       (RMSNorm, Q/K/V, ATTN, Wo, residual)
+;       (RMSNorm, W1, GELU, W2, residual)
+;
+; Trains all 6 weight matrices:
+;   Wq, Wk, Wv, Wo, W1, W2
+; (γ1, γ2 fixed at ones — RMSNORM_BK assumes γ=1.)
+;
+; Task: y = -x (sign flip). Same task as _attn_train_test.nml; with the
+; FFN added the model has more capacity, should converge further.
+;
+; Optimizer: SGD with GCLIP. lr=0.05. 200 steps.
+;
+; Persistent register allocation (full house):
+;   RK Wq    RL Wk    RM Wv    RN Wo    RO γ1
+;   RP γ2    RQ W1    RR W2
+;   RT x     RU z1 (intermediate)        RV target
+; ═══════════════════════════════════════════════════════════════════════
+
+; Tiny dimensions: N=4, D=4, H=8
+
+; ── Init weights ──
+ALLC R0 #[4,4]
+RANDN R0 #0.0 #0.3
+MOV   RK R0                    ; Wq
+
+ALLC R0 #[4,4]
+RANDN R0 #0.0 #0.3
+MOV   RL R0                    ; Wk
+
+ALLC R0 #[4,4]
+RANDN R0 #0.0 #0.3
+MOV   RM R0                    ; Wv
+
+ALLC R0 #[4,4]
+RANDN R0 #0.0 #0.3
+MOV   RN R0                    ; Wo
+
+ALLC R0 #[4]
+SADD  R0 R0 #1.0
+MOV   RO R0                    ; γ1 = ones
+MOV   RP R0                    ; γ2 = ones (same tensor — read-only after this)
+
+ALLC R0 #[4,8]
+RANDN R0 #0.0 #0.3
+MOV   RQ R0                    ; W1 [D=4, H=8]
+
+ALLC R0 #[8,4]
+RANDN R0 #0.0 #0.3
+MOV   RR R0                    ; W2 [H=8, D=4]
+
+; ── Data: random x and target = -x ──
+ALLC R0 #[4,4]
+RANDN R0 #0.0 #1.0
+MOV   RT R0
+ST    R0 @x_train
+
+SCLR  R1 R0 #-1.0
+MOV   RV R1
+ST    R1 @target
+
+; ── Initial loss ──
+MOV   R0 RT
+CALL  @transformer_attn        ; R8 = z1
+MOV   R0 R8
+CALL  @transformer_ffn         ; R8 = pred
+MSUB  R1 R8 RV
+EMUL  R1 R1 R1
+RDUC  R2 R1 #0
+ST    R2 @loss_initial
+
+; ── Training loop ──
+LOOP #200
+  ; ── Forward ──
+  MOV   R0 RT
+  CALL  @transformer_attn      ; R8 = z1 = attn(x)
+  MOV   RU R8                  ; save z1 for backward
+
+  MOV   R0 R8
+  CALL  @transformer_ffn       ; R8 = pred = ffn(z1)
+
+  ; ── Loss gradient: dpred = (pred - target) * 2/N ──
+  MSUB  RG R8 RV
+  SCLR  RG RG #0.5             ; dy in RG (convention)
+
+  ; ── Backward through FFN: input was z1 ──
+  MOV   R0 RU                  ; z1
+  CALL  @transformer_ffn_bk    ; R8 = dz1; @dW1, @dW2 saved
+
+  ; ── Backward through attention: input was x, incoming grad is dz1 ──
+  MOV   RG R8                  ; dz1 → RG (convention)
+  MOV   R0 RT                  ; x
+  CALL  @transformer_attn_bk   ; R8 = dx (unused); @dWq..@dWo saved
+
+  ; ── SGD updates with gradient clipping ──
+  LD    R1 @dW1
+  GCLIP R1 #1.0
+  WUPD  RQ R1 #0.05
+
+  LD    R1 @dW2
+  GCLIP R1 #1.0
+  WUPD  RR R1 #0.05
+
+  LD    R1 @dWq
+  GCLIP R1 #1.0
+  WUPD  RK R1 #0.05
+
+  LD    R1 @dWk
+  GCLIP R1 #1.0
+  WUPD  RL R1 #0.05
+
+  LD    R1 @dWv
+  GCLIP R1 #1.0
+  WUPD  RM R1 #0.05
+
+  LD    R1 @dWo
+  GCLIP R1 #1.0
+  WUPD  RN R1 #0.05
+ENDP
+
+; ── Final loss + final prediction ──
+MOV   R0 RT
+CALL  @transformer_attn
+MOV   R0 R8
+CALL  @transformer_ffn
+
+ST    R8 @final_pred
+MSUB  R1 R8 RV
+EMUL  R1 R1 R1
+RDUC  R2 R1 #0
+ST    R2 @loss_final
+HALT

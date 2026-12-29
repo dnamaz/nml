@@ -1,0 +1,91 @@
+; ═══════════════════════════════════════════════════════
+; House Price Predictor — Linear Regression with Training
+; STDLIB PORT — same training as house_price.nml but each
+; step (forward, loss+residual, gradient) goes through a
+; CALL @routine.
+;
+; Data file:  house_price.nml.data  (same as baseline)
+; Expected:   identical learned_weight/bias and prediction
+;             as the original house_price.nml
+;
+; Calling convention: see programs/stdlib.nml header.
+;   Persistent regs (RK..RV) hold parameters + data.
+;   Arg regs (R0..R3) marshalled before each CALL.
+; ═══════════════════════════════════════════════════════
+
+; ── Load training data, normalize, move to persistent registers ──
+LD   R0 @house_sizes            ; raw sqft   shape=[7,1]
+LD   R1 @prices                 ; raw price  shape=[7,1]
+SCLR R0 R0 #0.0005              ; sqft  / 2000
+SCLR R1 R1 #0.000002            ; price / 500000
+MOV  RK R0                      ; RK = X (persistent)
+MOV  RL R1                      ; RL = Y (persistent)
+
+; ── Initialize parameters into persistent regs ──
+LD   R2 @init_weight            ; W shape=[1,1]
+LEAF R3 #0.0                    ; b scalar
+MOV  RM R2                      ; RM = W (persistent)
+MOV  RN R3                      ; RN = b (persistent)
+
+; ── Training loop ──
+LOOP #2000
+  ; Forward: pred = linear_forward(x=RK, W=RM, b=RN)
+  MOV  R0 RK
+  MOV  R1 RM
+  MOV  R2 RN
+  CALL @linear_forward          ; R8 = pred  shape=[7,1]
+
+  ; Loss + residual: mse_residual(pred=R8, y=RL)
+  MOV  R0 R8
+  MOV  R1 RL
+  CALL @mse_residual            ; R8 = loss, R9 = pred - y
+
+  ; Build dy by scaling residual by 2/N (N=7 → 2/7 ≈ 0.2857)
+  SCLR RG R9 #0.2857
+
+  ; Grad: linear_grad(x=RK, W=RM, dy=RG)
+  MOV  R0 RK
+  MOV  R1 RM
+  CALL @linear_grad             ; R8 = dW, R9 = dx, RA = db
+
+  ; SGD update (in-place WUPD on persistent params)
+  WUPD RM R8 #0.01
+  WUPD RN RA #0.01
+ENDP
+
+; ── Save learned parameters ──
+ST   RM @learned_weight
+ST   RN @learned_bias
+
+; ── Inference: predict for query (1400 sqft) ──
+LD   R0 @query                  ; [[1400.0]]
+SCLR R0 R0 #0.0005              ; normalize → 0.7
+MOV  R1 RM
+MOV  R2 RN
+CALL @linear_forward            ; R8 = normalized pred
+SCLR R8 R8 #500000.0            ; denormalize back to dollars
+ST   R8 @predicted_price
+
+HALT
+
+; ═══════════════════════════════════════════════════════════════════════
+; STDLIB ROUTINES (paste-included from programs/stdlib.nml)
+; ═══════════════════════════════════════════════════════════════════════
+
+:linear_forward
+  MMUL R8 R0 R1
+  SADD R8 R8 R2
+  RET
+
+:linear_grad
+  TRNS RB R0
+  MMUL R8 RB RG
+  TRNS RC R1
+  MMUL R9 RG RC
+  RDUC RA RG #0
+  RET
+
+:mse_residual
+  LOSS R8 R0 R1 #0
+  MSUB R9 R0 R1
+  RET

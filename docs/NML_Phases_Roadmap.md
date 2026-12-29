@@ -6,7 +6,7 @@ This document describes the 5-phase capability expansion completed in March 2026
 Each phase was implemented, validated, and tested independently before the next phase began.
 Phases build on each other: Phase 2 GPU kernels operate on the 4D NCHW tensors introduced in Phase 1; Phase 4 ONNX import benefits from Phase 1 broadcasting; Phase 5 embeds the runtime that includes all prior phases.
 
-The result is a complete runtime at v1.0.0: 89 opcodes, GPU acceleration on three backends (CUDA, SYCL, Metal), ONNX model import, a clean C library API, and a Python binding.
+The result is a complete runtime at v1.0.0: 103 opcodes, GPU acceleration on three backends (CUDA, SYCL, Metal), ONNX model import, a clean C library API, and a Python binding.
 
 ---
 
